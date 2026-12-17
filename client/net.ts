@@ -116,13 +116,12 @@ export class NetClient {
     this.lastInput = i;
     if (!this.room || this.status !== "online") return;
     const now = performance.now();
-    if (this.clock.stalled(now)) {
-      // Anche se non vediamo più gli snapshot, prova a fermare il giocatore
-      // sul server quando si rilasciano i tasti o la scheda perde il focus.
-      if (i[0] === 0 && i[1] === 0 && !i[2]) this.send({ t: "input", i, seq: ++this.seq });
-      return;
-    }
     const seq = ++this.seq;
+    if (this.clock.stalled(now)) {
+      // Il canale in uscita può funzionare anche senza aggiornamenti in
+      // ingresso. Invia ogni transizione senza far avanzare la predizione.
+      return this.send({ t: "input", i, k: this.clock.stalledInputTick(now), seq });
+    }
     const tick = this.clock.inputTick(now);
     const k = tick === undefined ? undefined
       : this.predictor.record(tick, { mx: i[0], my: i[1], kick: i[2] === 1 }, seq);

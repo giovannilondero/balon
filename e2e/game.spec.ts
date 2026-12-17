@@ -40,6 +40,9 @@ function observe(page: Page, errors: string[]) {
 }
 
 test("online match, keyboard kick, guest reconnect and exit", async ({ page, context }) => {
+  // Two software-rendered WebGL tabs plus a reload can exhaust the total
+  // test budget on CI. Keep the individual input and contact deadlines.
+  test.setTimeout(60_000);
   const errors: string[] = [];
   const host = observe(page, errors);
   await page.goto("/");

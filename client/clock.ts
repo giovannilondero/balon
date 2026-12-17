@@ -63,6 +63,12 @@ export class MatchClock {
     return this.latest >= 0 && now - this.receivedAt > 300;
   }
 
+  // Durante un blocco degli snapshot il tick mostrato resta fermo. Stima
+  // comunque l'istante del comando, così il server riconosce i tap obsoleti.
+  stalledInputTick(now: number) {
+    return this.latest + Math.floor((now - this.receivedAt) * RATE) + 1;
+  }
+
   private lead() {
     return this.arrival === null ? this.initialLead : Math.min(MAX_LEAD, Math.max(1, this.arrival - this.offset));
   }

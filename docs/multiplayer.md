@@ -19,8 +19,9 @@ the two discs' combined radii.
   The server confirms sounds, goals and the final result.
 - [The clock](../client/clock.ts) uses the server tick at ping arrival and a rolling estimate
   of delay. It takes input timestamps between frames. After a gap of over 300 ms, the client
-  pauses new predictions and resends the current input when snapshots resume. A full release
-  still goes to the server during the gap. A whole tap during a long outage can be lost.
+  pauses prediction while continuing to send timestamped input changes over the open socket.
+  It resends the current input when snapshots resume. The server can still collapse stale taps
+  if the outgoing connection also stalls.
 - The server simulates at 60 Hz. It normally sends state every other tick, with extra updates
   for large input changes and events. After catching up it sends one state with all accumulated
   events. Where the socket exposes backpressure, it can skip intermediate states without events.

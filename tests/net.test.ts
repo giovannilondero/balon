@@ -311,7 +311,7 @@ test("chiusura 4000: nuovo token e stanza abbandonata", () => {
   assert.equal(last().of("hello")[0]!.token, fresh);
 });
 
-test("stallo di 300 ms: input sospesi, poi ripresi con il comando corrente al nuovo snapshot", () => {
+test("stallo di 300 ms: gli input partono subito e il comando corrente viene risincronizzato", () => {
   const client = create();
   const ws = inMatch(client);
   client.input([10, 0, 0]);
@@ -321,14 +321,14 @@ test("stallo di 300 ms: input sospesi, poi ripresi con il comando corrente al nu
   advance(301);
   const pings = ws.of("ping").length;
   client.input([20, 0, 1]);
-  assert.equal(ws.of("input").length, 1);
+  assert.deepEqual(ws.of("input")[1], { t: "input", i: [20, 0, 1], k: 119, seq: 2 });
 
   ws.frame(binary(120, [{ type: "start", tick: 120 }]));
   const inputs = ws.of("input");
-  assert.equal(inputs.length, 2);
-  assert.deepEqual(inputs[1]!.i, [20, 0, 1]);
-  assert.equal(inputs[1]!.seq, 2);
-  assert.ok(typeof inputs[1]!.k === "number" && inputs[1]!.k > 120);
+  assert.equal(inputs.length, 3);
+  assert.deepEqual(inputs[2]!.i, [20, 0, 1]);
+  assert.equal(inputs[2]!.seq, 3);
+  assert.ok(typeof inputs[2]!.k === "number" && inputs[2]!.k > 120);
   assert.equal(ws.of("ping").length, pings + 1);
 
   ws.frame(binary(120, [{ type: "start", tick: 120 }])); // duplicato dopo la ripresa
@@ -376,5 +376,25 @@ test("il rilascio totale arriva al server anche se gli snapshot si interrompono"
   client.input([100, 0, 1]);
   advance(350);
   client.input([0, 0, 0]);
-  assert.deepEqual(ws.of("input").at(-1), { t: "input", i: [0, 0, 0], seq: 2 });
+  assert.deepEqual(ws.of("input").at(-1), { t: "input", i: [0, 0, 0], k: 122, seq: 2 });
+});
+
+test("un tap fra due snapshot distanti non perde né la pressione né il rilascio", () => {
+  const client = create();
+  const ws = inMatch(client);
+  advance(500);
+  assert.equal(client.stalled, true);
+  client.input([-100, 0, 0]);
+  client.input([-100, 0, 1]);
+  advance(10);
+  client.input([-100, 0, 0]);
+  client.input([0, 0, 0]);
+  assert.deepEqual(ws.of("input").map(({ seq, k, i }) => [seq, k, i]), [
+    [1, 131, [-100, 0, 0]],
+    [2, 131, [-100, 0, 1]],
+    [3, 131, [-100, 0, 0]],
+    [4, 131, [0, 0, 0]],
+  ]);
+  ws.frame(binary(132));
+  assert.deepEqual(ws.of("input").at(-1)?.i, [0, 0, 0]);
 });
