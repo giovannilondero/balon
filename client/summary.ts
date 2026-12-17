@@ -11,10 +11,7 @@ export class SummaryView {
   private rendered: MatchReport | null = null;
   private renderedFor = "";
 
-  constructor(
-    private net: NetClient,
-    onLeave: () => void,
-  ) {
+  constructor(net: NetClient, onLeave: () => void) {
     $("sum-rematch").addEventListener("click", () => net.send({ t: "start", minutes: net.room?.minutes }));
     $("sum-warmup").addEventListener("click", () => net.send({ t: "warmup" }));
     $("sum-leave").addEventListener("click", onLeave);
@@ -25,7 +22,7 @@ export class SummaryView {
     const el = $("summary");
     const report = room?.lastMatch ?? null;
     if (!visible || !report) {
-      el.hidden = true;
+      if (!el.hidden) el.hidden = true;
       return;
     }
     const key = `${room!.hostId}|${meId}`;
@@ -34,7 +31,7 @@ export class SummaryView {
       this.rendered = report;
       this.renderedFor = key;
     }
-    el.hidden = false;
+    if (el.hidden) el.hidden = false;
   }
 
   private render(report: MatchReport, room: RoomInfo, meId: string | null) {

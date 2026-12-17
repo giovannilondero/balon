@@ -1,22 +1,13 @@
-import { TICK_RATE, type GameEvent } from "../shared/game.ts";
+import type { GameEvent } from "../shared/game.ts";
 import type { ClientMessage, RoomInfo, RoomSummary, ServerMessage, Snapshot } from "../shared/protocol.ts";
+import { parseServerMessage } from "../shared/messages.ts";
+import { decodeSnapshot, SNAPSHOT_VERSION } from "../shared/snapshot.ts";
+import { MatchClock } from "./clock.ts";
 import { t } from "./i18n.ts";
 import type { InputTuple } from "./input.ts";
 import { Predictor, type RenderState } from "./predict.ts";
 
 export type { RenderPlayer, RenderState } from "./predict.ts";
-
-const TICKS_PER_MS = TICK_RATE / 1000;
-/**
- * Il client mostra la partita in anticipo sul server di quanto serve ai suoi comandi
- * per arrivare in tempo: il ritardo misurato dai ping (il peggiore degli ultimi),
- * più questo margine in tick.
- */
-const LEAD_MARGIN = 1;
-const LEAD_SAMPLES = 10;
-const LEAD_START = 6;
-/** Di quanto l'anticipo può correggere la velocità del tempo mostrato, per non dare scatti. */
-const LEAD_SLEW = 0.1;
 
 export type ConnectionStatus = "connecting" | "online" | "offline";
 
@@ -30,25 +21,46 @@ export class NetClient {
   onRooms: (rooms: RoomSummary[], network: "lan" | "internet") => void = () => {};
   onRoom: (room: RoomInfo | null) => void = () => {};
   onError: (message: string) => void = () => {};
-  onEvent: (e: GameEvent) => void = () => {};
+  onEvent: (e: GameEvent, predicted: boolean) => void = () => {};
+  onPredictedKick: Predictor["onKick"] = () => {};
 
   private ws: WebSocket | null = null;
   private token = sessionToken();
   private predictor = new Predictor();
   private events: GameEvent[] = [];
-  /** Tick del server ≈ ora × TICK_RATE + offset, misurato sugli snapshot arrivati prima. */
-  private clockOffset: number | null = null;
-  private lead = LEAD_START;
-  private leadSamples: number[] = [];
-  /** Il tick (frazionario) mostrato all'ultimo frame. */
-  private shownTick: number | null = null;
-  private shownAt = 0;
+  private clock = new MatchClock();
+  private seq = 0;
+  private binary = true;
+  private invalidFrames = 0;
+  private lastPong = 0;
+  private lastPing = 0;
+  private joinedAt = 0;
   private retry = 0;
   private lastInput: InputTuple | null = null;
 
   constructor() {
+    this.predictor.onKick = (kick) => this.onPredictedKick(kick);
     this.open();
-    setInterval(() => this.send({ t: "ping", c: performance.now() }), 1000);
+    setInterval(() => {
+      const now = performance.now();
+      if (this.status !== "online") return;
+      // In background i timer possono restare sospesi per un minuto.
+      if (document.hidden || now - this.lastPing > 8000) this.lastPong = now;
+      if (now - this.lastPong > 8000) this.ws?.close(4001, "Heartbeat timeout");
+      else {
+        const period = !this.room ? 1000 : now - this.joinedAt < 500 ? 100 : 250;
+        if (now - this.lastPing >= period - 5) this.probe();
+      }
+    }, 50);
+  }
+
+  get stalled() {
+    return this.status !== "online" || this.clock.stalled(performance.now());
+  }
+
+  private probe() {
+    this.lastPing = performance.now();
+    this.send({ t: "ping", c: this.lastPing });
   }
 
   private open() {
@@ -56,18 +68,43 @@ export class NetClient {
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const ws = new WebSocket(`${proto}://${location.host}/ws`);
     this.ws = ws;
+    ws.binaryType = "arraybuffer";
     ws.onopen = () => {
       this.retry = 0;
-      ws.send(JSON.stringify({ t: "hello", token: this.token } satisfies ClientMessage));
+      ws.send(JSON.stringify({ t: "hello", token: this.token, binary: this.binary ? SNAPSHOT_VERSION : undefined } satisfies ClientMessage));
     };
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       if (this.ws !== ws) return;
       this.setStatus("offline");
+      if (event.code === 4000) {
+        // Una scheda duplicata può aver ereditato il token: non strapparsi
+        // a vicenda la sessione ricollegandosi all'infinito.
+        sessionStorage.removeItem("balon:token");
+        this.token = sessionToken();
+        this.room = null;
+        this.resetTiming();
+        this.onRoom(null);
+      }
       // Riconnessione con backoff: il server ci tiene il posto per qualche secondo.
       const delay = Math.min(5000, 300 * 2 ** this.retry++);
       setTimeout(() => this.open(), delay);
     };
-    ws.onmessage = (e) => this.receive(JSON.parse(e.data) as ServerMessage);
+    ws.onmessage = ({ data }) => {
+      if (this.ws !== ws) return;
+      const msg = typeof data === "string"
+        ? parseServerMessage(data)
+        : decodeSnapshot(data, this.room?.roster, this.room?.rosterVersion);
+      if (!msg) {
+        if (typeof data === "string") return console.warn("Messaggio server non valido");
+        if (++this.invalidFrames === 3) {
+          this.binary = false;
+          ws.close(4002, "Resync with JSON");
+        }
+        return;
+      }
+      if (msg.t === "snap") this.invalidFrames = 0;
+      this.receive(msg);
+    };
   }
 
   private setStatus(s: ConnectionStatus) {
@@ -75,15 +112,21 @@ export class NetClient {
     this.onStatus(s);
   }
 
-  /** I comandi valgono dal prossimo tick mostrato: il client li simula subito, il server a quel tick. */
   input(i: InputTuple) {
     this.lastInput = i;
-    let k: number | undefined;
-    if (this.room && this.shownTick !== null) {
-      k = Math.floor(this.shownTick) + 1;
-      this.predictor.record(k, { mx: i[0], my: i[1], kick: i[2] === 1 });
+    if (!this.room || this.status !== "online") return;
+    const now = performance.now();
+    if (this.clock.stalled(now)) {
+      // Anche se non vediamo più gli snapshot, prova a fermare il giocatore
+      // sul server quando si rilasciano i tasti o la scheda perde il focus.
+      if (i[0] === 0 && i[1] === 0 && !i[2]) this.send({ t: "input", i, seq: ++this.seq });
+      return;
     }
-    this.send({ t: "input", i, k });
+    const seq = ++this.seq;
+    const tick = this.clock.inputTick(now);
+    const k = tick === undefined ? undefined
+      : this.predictor.record(tick, { mx: i[0], my: i[1], kick: i[2] === 1 }, seq);
+    this.send({ t: "input", i, k, seq });
   }
 
   send(msg: ClientMessage) {
@@ -94,6 +137,8 @@ export class NetClient {
     switch (msg.t) {
       case "welcome":
         this.id = msg.id;
+        this.lastPong = performance.now();
+        this.probe();
         this.setStatus("online");
         // Se il server non ci rimette in partita, la stanza è persa.
         if (this.room) this.waitRejoin();
@@ -103,6 +148,8 @@ export class NetClient {
       case "joined":
         this.room = msg.room;
         this.resetTiming();
+        this.joinedAt = performance.now();
+        this.probe();
         if (this.lastInput) this.input(this.lastInput);
         return this.onRoom(msg.room);
       case "room":
@@ -110,12 +157,14 @@ export class NetClient {
         return this.onRoom(msg.room);
       case "left":
         this.room = null;
+        this.resetTiming();
         return this.onRoom(null);
       case "error":
         return this.onError(t(`error.${msg.code}`));
       case "pong":
-        this.ping = Math.round(performance.now() - msg.c);
-        if (msg.a !== undefined && this.clockOffset !== null) this.measureLead(msg.a + 1 - (msg.c * TICKS_PER_MS + this.clockOffset));
+        this.lastPong = performance.now();
+        this.ping = Math.round(this.lastPong - msg.c);
+        if (msg.a !== undefined) this.clock.pong(msg.c, this.lastPong, msg.a);
         return;
       case "snap":
         return this.receiveSnapshot(msg);
@@ -139,45 +188,40 @@ export class NetClient {
   private resetTiming() {
     this.predictor.reset();
     this.events = [];
-    this.clockOffset = null;
-    this.shownTick = null;
-    // Le misure sono relative all'orologio della stanza: con una stanza nuova non valgono più.
-    this.leadSamples = [];
-  }
-
-  /** `late`: quanti tick dopo il nostro orologio è arrivato un ping al server. */
-  private measureLead(late: number) {
-    this.leadSamples.push(late);
-    if (this.leadSamples.length > LEAD_SAMPLES) this.leadSamples.shift();
-    this.lead = Math.min(2 * TICK_RATE, Math.max(1, Math.max(...this.leadSamples) + LEAD_MARGIN));
+    this.clock = new MatchClock();
+    this.seq = 0;
   }
 
   private receiveSnapshot(msg: Snapshot) {
-    // Si segue lo snapshot arrivato prima: quelli rallentati dal jitter non devono
-    // spostare l'orologio. Scende piano, nel caso il server rallenti davvero.
-    const estimate = msg.tick - performance.now() * TICKS_PER_MS;
-    if (this.clockOffset === null || Math.abs(estimate - this.clockOffset) > 2 * TICK_RATE) this.clockOffset = estimate;
-    else if (estimate > this.clockOffset) this.clockOffset = estimate;
-    else this.clockOffset += (estimate - this.clockOffset) * 0.01;
-    this.predictor.receive(msg);
+    if (!this.room) return;
+    const now = performance.now();
+    const resuming = this.clock.stalled(now);
+    if (!this.clock.snapshot(msg.tick, now, this.ping)) return;
+    if (resuming) {
+      this.predictor.reset();
+      this.events = [];
+    }
+    this.predictor.receive(msg, this.room.rosterVersion === undefined);
+    if (resuming) {
+      if (this.lastInput) this.input(this.lastInput);
+      this.probe();
+    }
+    // Se il browser sospende requestAnimationFrame ma continua a ricevere
+    // messaggi, non riprodurre minuti di effetti tutti insieme al ritorno.
+    if (this.events.length && this.events[0].tick < msg.tick - 30) {
+      this.events = this.events.filter((e) => e.tick >= msg.tick - 30);
+    }
     this.events.push(...msg.events);
   }
 
-  /** Stato da mostrare adesso, simulato in anticipo. Gli eventi escono quando arrivano. */
   sample(now: number, dt: number): RenderState | null {
-    while (this.events.length) this.onEvent(this.events.shift()!);
-    if (this.clockOffset === null) return null;
-    const ideal = now * TICKS_PER_MS + this.clockOffset + this.lead;
-    if (this.shownTick === null || Math.abs(ideal - this.shownTick) > TICK_RATE) {
-      this.shownTick = ideal;
-    } else {
-      // Il tempo mostrato non torna mai indietro: si avvicina all'ideale andando un po' più piano o più veloce.
-      const elapsed = (now - this.shownAt) * TICKS_PER_MS;
-      const natural = this.shownTick + elapsed;
-      this.shownTick = natural + Math.max(-LEAD_SLEW * elapsed, Math.min(LEAD_SLEW * elapsed, ideal - natural));
+    for (const e of this.events) {
+      const predicted = e.type === "kick" && e.id === this.id && this.predictor.confirmKick(e.tick);
+      this.onEvent(e, predicted);
     }
-    this.shownAt = now;
-    return this.predictor.sample(this.shownTick, this.id, dt);
+    this.events.length = 0;
+    const target = this.clock.sample(now);
+    return target === null ? null : this.predictor.sample(target, this.id, dt);
   }
 }
 

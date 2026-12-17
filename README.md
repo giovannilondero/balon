@@ -12,12 +12,28 @@ Multiplayer disc football in the browser, with a tilted 3D view.
 
 ## Getting started
 
+Use Node.js 26 or newer, pnpm 12.29.0 and Bun for the local game server.
+
 ```sh
 pnpm install
 pnpm dev      # game server on :3001 + Vite on :5173
 ```
 
 Open http://localhost:5173 (more tabs = more players; on the same network it also works with the machine's IP).
+
+## Verification
+
+```sh
+pnpm typecheck
+pnpm test
+pnpm bench:network
+pnpm exec playwright install --with-deps chromium --only-shell
+pnpm test:e2e
+```
+
+The browser tests build the client and run a local Cloudflare Worker. They cover keyboard and touch input,
+two players seeing the same kick, reconnection, lobby accessibility and a full ten-player WebSocket room.
+See [Multiplayer measurements](docs/multiplayer.md) for the network simulation, CPU measurements and baseline.
 
 ## Matches
 
@@ -62,7 +78,7 @@ pnpm build && pnpm start   # http://localhost:3001
 - `server/index.ts`: serves the hub with Bun (development, self-hosting); `server/worker.ts`: the same hub on Cloudflare
 - `server/rooms.ts`, `server/network.ts`: rooms and detecting the client's network
 - `server/bot.ts`: CPU players; they produce the same input as a human (stick + kick)
-- `client/`: Three.js rendering, snapshot interpolation, lobby, HUD, keyboard/touch input, synthesized audio, i18n
+- `client/`: Three.js rendering, client prediction and reconciliation, lobby, HUD, keyboard/touch input, synthesized audio, i18n
 - `scripts/icons.ts`: generates the favicon and PWA icons in `client/public/` (`pnpm icons`)
 
 ## License

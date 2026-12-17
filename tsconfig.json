@@ -9,9 +9,10 @@
     "noEmit": true,
     "skipLibCheck": true,
     "allowImportingTsExtensions": true,
+    "erasableSyntaxOnly": true,
     "verbatimModuleSyntax": true
   },
-  "include": ["shared", "server", "client", "vite.config.ts"],
+  "include": ["shared", "server", "client", "tests", "scripts", "e2e", "playwright.config.ts", "vite.config.ts"],
   // Cloudflare's runtime, not the DOM nor Bun: checked by tsconfig.worker.json.
   "exclude": ["server/worker.ts"]
 }

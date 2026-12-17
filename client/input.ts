@@ -21,13 +21,12 @@ export class Controls {
   private stick = { x: 0, y: 0 };
   private touchKick = false;
   private last = "";
+  private onChange: (input: InputTuple) => void;
 
-  constructor(
-    private onChange: (input: InputTuple) => void,
-    onTeamSwitch: () => void,
-  ) {
+  constructor(onChange: (input: InputTuple) => void, onTeamSwitch: () => void) {
+    this.onChange = onChange;
     window.addEventListener("keydown", (e) => {
-      if (!this.enabled || e.target instanceof HTMLInputElement) return;
+      if (!this.enabled || isTextField(e.target)) return;
       if (e.code === "KeyT" && !e.repeat) onTeamSwitch();
       if (!(e.code in MOVE) && !KICK.has(e.code)) return;
       e.preventDefault();
@@ -38,7 +37,12 @@ export class Controls {
       this.keys.delete(e.code);
       this.update();
     });
+    // Tasti o dita rilasciati mentre la pagina non ha il focus non arrivano mai: si azzera.
     window.addEventListener("blur", () => this.reset());
+    window.addEventListener("pagehide", () => this.reset());
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") this.reset();
+    });
   }
 
   setStick(x: number, y: number) {
@@ -81,5 +85,8 @@ export class Controls {
     }
   }
 }
+
+const isTextField = (target: EventTarget | null) =>
+  typeof HTMLInputElement !== "undefined" && target instanceof HTMLInputElement;
 
 const clamp = (v: number) => Math.max(-1, Math.min(1, v));

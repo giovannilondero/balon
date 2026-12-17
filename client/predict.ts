@@ -1,18 +1,14 @@
 // Predizione: invece di aspettare che il server confermi ogni tasto, il client
 // simula la partita in anticipo con la stessa fisica del server (`shared/game.ts`),
 // ripartendo dall'ultimo stato ricevuto. I propri comandi sono quelli veri, quelli
-// degli altri restano gli ultimi noti. A ogni stato nuovo si risimula da lì, e lo
+// degli altri includono i prossimi comandi già noti. A ogni stato nuovo si risimula da lì, e lo
 // scarto rispetto a quanto già mostrato si riassorbe in pochi frame invece di saltare.
 import { createState, step, TICK_RATE, type GameEvent, type GameState, type Input, type Team } from "../shared/game.ts";
 import type { Snapshot } from "../shared/protocol.ts";
+import { enqueue, MAX_AHEAD, type Command } from "../shared/inputs.ts";
 
-/** Oltre questo anticipo sull'ultimo stato ricevuto (connessione ferma) la simulazione si ferma. */
-const MAX_AHEAD = 2 * TICK_RATE;
-/** Scarti più grandi sono teletrasporti (gol, cambio squadra): si mostrano subito. */
-const SNAP_DISTANCE = 60;
-/** Quanto in fretta si riassorbe lo scarto tra predizione e server (1/s). */
-const ERROR_DECAY = 12;
 const BALL_KEY = " ball";
+type Kick = Extract<GameEvent, { type: "kick" }>;
 
 export interface RenderPlayer {
   id: string;
@@ -44,13 +40,17 @@ export class Predictor {
   private base: Snapshot | null = null;
   private fresh = false;
   private state: GameState | null = null;
-  /** Posizioni al tick prima di `state`, per disegnare tra un tick e l'altro. */
-  private prev = new Map<string, Point>();
+  private previous: Point[] = [];
   private error = new Map<string, Point>();
-  /** I propri comandi, ognuno col tick da cui vale. */
-  private inputs: { tick: number; input: Input }[] = [];
-  /** Gli eventi simulati si buttano: fanno fede quelli del server. */
-  private readonly scratch: GameEvent[] = [];
+  private inputs: Command[] = [];
+  private scratch: GameEvent[] = [];
+  private lastFrame: RenderState | null = null;
+  private fraction = 1;
+  private predictedPress = 0;
+  private activePress = 0;
+  private appliedPress = 0;
+  private predictedKicks: number[] = [];
+  onKick: (event: Kick) => void = () => {};
 
   get ready() {
     return this.base !== null;
@@ -59,55 +59,66 @@ export class Predictor {
   reset() {
     this.base = null;
     this.state = null;
-    this.prev.clear();
+    this.lastFrame = null;
     this.error.clear();
     this.inputs = [];
+    this.predictedPress = this.activePress = this.appliedPress = 0;
+    this.predictedKicks = [];
   }
 
-  receive(snap: Snapshot) {
+  receive(snap: Snapshot, legacy = false) {
     if (this.base && snap.tick <= this.base.tick) return;
+    if (legacy) this.inputs = this.inputs.filter((cmd) => cmd.tick > snap.tick);
     this.base = snap;
     this.fresh = true;
   }
 
-  record(tick: number, input: Input) {
-    while (this.inputs.length && this.inputs.at(-1)!.tick >= tick) this.inputs.pop();
-    this.inputs.push({ tick, input });
+  record(tick: number, input: Input, seq: number) {
+    const at = enqueue(this.inputs, { tick, input, seq }, this.base?.tick ?? 0);
+    if (this.state && at <= this.state.tick) this.fresh = true;
+    return at;
   }
 
-  /** Lo stato da mostrare al tick (frazionario) `target`; `meId` è chi gioca da qui. */
+  /** L'anello locale è già partito? Il suono aspetta sempre la conferma. */
+  confirmKick(tick: number) {
+    const i = this.predictedKicks.findIndex((t) => Math.abs(t - tick) <= 12);
+    if (i < 0) return false;
+    this.predictedKicks.splice(i, 1);
+    return true;
+  }
+
   sample(target: number, meId: string | null, dt: number): RenderState | null {
     const base = this.base;
     if (!base) return null;
     if (this.fresh || !this.state) this.rebase(base, meId);
     const state = this.state!;
-    const goal = Math.min(Math.floor(target), base.tick + MAX_AHEAD);
+    const goal = Math.min(Math.ceil(target), base.tick + MAX_AHEAD);
     this.advance(state, goal, meId);
-    // Ferma (connessione persa o tick non ancora raggiunto): niente interpolazione oltre lo stato.
-    const frac = state.tick === Math.floor(target) ? target - state.tick : 1;
+    this.fraction = state.tick === Math.ceil(target) ? 1 + target - state.tick : 1;
 
-    const decay = Math.exp(-ERROR_DECAY * dt);
-    for (const [key, e] of this.error) {
-      e.x *= decay;
-      e.y *= decay;
-      if (Math.abs(e.x) + Math.abs(e.y) < 0.01) this.error.delete(key);
-    }
-    const shown = (key: string, now: Point) => {
-      const before = this.prev.get(key) ?? now;
+    // Un errore visivo di 5 unità basta a falsare la portata del tiro.
+    // In prossimità della palla privilegiamo il contatto rispetto alla morbidezza.
+    const me = state.players.find((p) => p.id === meId);
+    const close = me && Math.hypot(me.x - state.ball.x, me.y - state.ball.y) < 70;
+    const shown = (key: string, index: number, point: Point) => {
+      const result = this.interpolate(index, point);
       const e = this.error.get(key);
-      return { x: lerp(before.x, now.x, frac) + (e?.x ?? 0), y: lerp(before.y, now.y, frac) + (e?.y ?? 0) };
+      if (!e) return result;
+      const contact = close && (key === meId || key === BALL_KEY);
+      const decay = Math.exp(-(contact ? 55 : key === BALL_KEY ? 26 : 16) * dt);
+      const scale = Math.min(decay, (contact ? 1 : 12) / Math.hypot(e.x, e.y));
+      e.x *= scale;
+      e.y *= scale;
+      result.x += e.x;
+      result.y += e.y;
+      return result;
     };
-    const meta = new Map(base.players.map((p) => [p.id, p]));
-    return {
-      ball: shown(BALL_KEY, state.ball),
-      players: state.players.map((p) => ({
-        id: p.id,
-        name: p.name,
-        team: p.team,
-        ...shown(p.id, p),
-        k: p.input.kick,
-        away: p.away,
-        bot: meta.get(p.id)?.bot ?? false,
+    this.lastFrame = {
+      ball: shown(BALL_KEY, 0, state.ball),
+      players: state.players.map((p, index) => ({
+        id: p.id, name: p.name, team: p.team,
+        ...shown(p.id, index + 1, p),
+        k: p.input.kick, away: p.away, bot: base.players[index].bot,
       })),
       score: base.score,
       match: base.match,
@@ -116,51 +127,102 @@ export class Predictor {
       time: Math.ceil(base.timeLeft / TICK_RATE),
       golden: base.golden,
     };
+    return this.lastFrame;
   }
 
-  /** Riparte dallo stato del server; lo scarto con la predizione precedente diventa errore da riassorbire. */
+  private interpolate(index: number, point: Point) {
+    const before = this.previous[index];
+    return { x: lerp(before.x, point.x, this.fraction), y: lerp(before.y, point.y, this.fraction) };
+  }
+
   private rebase(base: Snapshot, meId: string | null) {
     this.fresh = false;
     const old = this.state;
+    const frame = this.lastFrame;
     const next = fromSnapshot(base);
-    this.prev = positions(next);
-    if (old && old.tick > next.tick && old.tick - next.tick <= MAX_AHEAD) {
-      this.advance(next, old.tick, meId);
-      const after = positions(next);
-      for (const [key, was] of positions(old)) {
-        const now = after.get(key);
-        if (!now) continue;
-        const e = this.error.get(key) ?? { x: 0, y: 0 };
-        e.x += was.x - now.x;
-        e.y += was.y - now.y;
-        if (Math.hypot(e.x, e.y) > SNAP_DISTANCE) this.error.delete(key);
-        else this.error.set(key, e);
-      }
-    } else {
-      this.error.clear();
-    }
     this.state = next;
-    // Serve solo il comando in corso al tick dello stato e quelli successivi.
-    while (this.inputs.length > 1 && this.inputs[1].tick <= base.tick) this.inputs.shift();
+    this.error.clear();
+    this.remember(next);
+    const me = base.players.find((p) => p.id === meId);
+    const ack = me?.ack ?? 0;
+    // Un comando tardivo resta in previsione finché il server non lo applica.
+    // Un ack cumulativo copre anche i movimenti sostituiti nello stesso tick.
+    const pending = this.inputs;
+    this.inputs = [];
+    for (const cmd of pending) {
+      if (cmd.seq <= ack) {
+        this.appliedPress = cmd.input.kick ? this.appliedPress || cmd.seq : 0;
+        continue;
+      }
+      enqueue(this.inputs, cmd, base.tick);
+    }
+    this.activePress = me?.i[2] ? this.appliedPress || ack : 0;
+    if (!frame || !old || old.tick <= base.tick || old.tick - base.tick > MAX_AHEAD || frame.match !== base.match) return;
+
+    // Confronta le posizioni alla stessa frazione dell'ultimo tick mostrato.
+    const kicked = this.advance(next, old.tick, meId);
+    const correct = (key: string, index: number, point: Point, before: Point) => {
+      const now = this.interpolate(index, point);
+      const x = before.x - now.x, y = before.y - now.y;
+      const distance = Math.hypot(x, y);
+      if (distance > 0.01 && distance < 60) this.error.set(key, { x, y });
+    };
+    if (!kicked) correct(BALL_KEY, 0, next.ball, frame.ball);
+    next.players.forEach((p, index) => {
+      const before = frame.players.find((other) => other.id === p.id);
+      if (before && before.team === p.team) correct(p.id, index + 1, p, before);
+    });
+  }
+
+  /** Conserva una sola coppia di posizioni per disco, anche durante il replay. */
+  private remember(state: GameState) {
+    for (let i = 0; i <= state.players.length; i++) {
+      const p = i === 0 ? state.ball : state.players[i - 1];
+      const prev = this.previous[i] ??= { x: 0, y: 0 };
+      prev.x = p.x;
+      prev.y = p.y;
+    }
   }
 
   private advance(state: GameState, to: number, meId: string | null) {
+    const base = this.base!;
+    let kicked = false;
     while (state.tick < to) {
-      this.prev = positions(state);
-      const me = meId === null ? undefined : state.players.find((p) => p.id === meId);
-      if (me) me.input = this.inputAt(state.tick + 1) ?? me.input;
+      if (state.tick + 1 === to) this.remember(state);
+      const tick = state.tick + 1;
+      for (let i = 0; i < state.players.length; i++) {
+        const p = state.players[i];
+        if (p.id === meId) {
+          for (const cmd of this.inputs) {
+            if (cmd.tick > tick) break;
+            if (cmd.tick === tick) {
+              p.input = cmd.input;
+              this.activePress = cmd.input.kick ? this.activePress || cmd.seq : 0;
+            }
+          }
+        } else {
+          const future = base.players[i].future;
+          if (!future) continue;
+          for (const [delta, mx, my, kick] of future) {
+            if (base.tick + delta === tick) p.input = { mx, my, kick: kick === 1 };
+          }
+        }
+      }
       step(state, this.scratch);
+      for (const event of this.scratch) {
+        if (event.type !== "kick" || event.id !== meId) continue;
+        kicked = true;
+        this.error.delete(BALL_KEY);
+        // Un solo effetto per pressione, anche se la correzione cambia il tick del calcio.
+        if (this.activePress <= this.predictedPress) continue;
+        this.predictedPress = this.activePress;
+        this.predictedKicks = this.predictedKicks.filter((t) => t >= tick - MAX_AHEAD);
+        this.predictedKicks.push(tick);
+        this.onKick(event);
+      }
       this.scratch.length = 0;
     }
-  }
-
-  private inputAt(tick: number) {
-    let found: Input | undefined;
-    for (const entry of this.inputs) {
-      if (entry.tick > tick) break;
-      found = entry.input;
-    }
-    return found;
+    return kicked;
   }
 }
 
@@ -189,12 +251,6 @@ function fromSnapshot(s: Snapshot): GameState {
   state.timeLeft = s.timeLeft;
   state.golden = s.golden;
   return state;
-}
-
-function positions(state: GameState) {
-  const map = new Map<string, Point>([[BALL_KEY, { x: state.ball.x, y: state.ball.y }]]);
-  for (const p of state.players) map.set(p.id, { x: p.x, y: p.y });
-  return map;
 }
 
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t;

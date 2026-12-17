@@ -32,7 +32,8 @@ const controls = new Controls(
   (i) => net.input(i),
   () => net.send({ t: "team" }),
 );
-if (touch) setupTouch($("touch"), controls);
+const touchPanel = $("touch");
+if (touch) setupTouch(touchPanel, controls);
 
 const lobby = new Lobby(net, () => {
   unlockAudio();
@@ -78,12 +79,13 @@ net.onRoom = (room) => {
   }
 };
 
-let names = new Map<string, { name: string; team: "red" | "blue" }>();
+const names = new Map<string, { name: string; team: "red" | "blue" }>();
 
-net.onEvent = (e) => {
+net.onPredictedKick = (e) => scene.kickEffect(e.x, e.y, names.get(e.id)?.team);
+net.onEvent = (e, predicted) => {
   switch (e.type) {
     case "kick":
-      scene.kickEffect(e.x, e.y, names.get(e.id)?.team);
+      if (!predicted) scene.kickEffect(e.x, e.y, names.get(e.id)?.team);
       return playKick();
     case "post":
       return playPost();
@@ -109,14 +111,16 @@ let prev = performance.now();
 function frame(now: number) {
   const dt = Math.min(0.1, (now - prev) / 1000);
   prev = now;
-  const state = (net.room && net.sample(now, dt)) || IDLE;
-  names = new Map(state.players.map((p) => [p.id, p]));
+  const state = (net.room && net.sample(performance.now(), dt)) || IDLE;
+  names.clear();
+  for (const p of state.players) names.set(p.id, p);
   if (net.room) hud.update(state, net.room, net.id);
   if (state.match !== "ended") endedAt = null;
   // Se rientri in una partita già finita endedAt è null: riepilogo subito.
   const showSummary = net.room !== null && state.match === "ended" && (endedAt === null || now - endedAt > SUMMARY_DELAY_MS);
   summary.update(showSummary, net.room, net.id);
-  $("touch").hidden = !(net.room && touch && state.match === "running" && !showSummary);
+  const hidden = !(net.room && touch && state.match === "running" && !showSummary);
+  touchPanel.toggleAttribute("hidden", hidden);
   scene.update(state, net.id, dt);
   requestAnimationFrame(frame);
 }

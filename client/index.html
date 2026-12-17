@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, user-scalable=no" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>Balón</title>
     <meta name="theme-color" content="#0a1410" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -26,8 +26,8 @@
           <input id="name" data-i18n-placeholder="home.name.placeholder" placeholder="What's your name?" maxlength="16" autocomplete="off" required />
         </label>
 
-        <section id="invite" hidden>
-          <p><span data-i18n="home.invite">You've been invited to match</span> <strong id="invite-code"></strong></p>
+        <section id="invite" aria-labelledby="invite-label" hidden>
+          <p><span id="invite-label" data-i18n="home.invite">You've been invited to match</span> <strong id="invite-code"></strong></p>
           <button id="invite-join" class="primary" data-i18n="home.join">Join</button>
         </section>
 
@@ -55,7 +55,7 @@
         </section>
 
         <form id="join-code">
-          <input id="code" data-i18n-placeholder="home.code.placeholder" placeholder="Code" maxlength="4" autocomplete="off" autocapitalize="characters" />
+          <input id="code" aria-label="Code" data-i18n-aria-label="home.code.placeholder" data-i18n-placeholder="home.code.placeholder" placeholder="Code" maxlength="4" autocomplete="off" autocapitalize="characters" />
           <button type="submit" data-i18n="home.join">Join</button>
         </form>
 

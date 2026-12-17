@@ -8,7 +8,7 @@ import { networkOf } from "./network.ts";
 
 /**
  * Un telefono che va in standby non saluta: smette e basta di parlare. Il client
- * manda un ping ogni 2 s, ma Chrome sveglia una tab nascosta da un po' solo una
+ * manda ping periodici, ma Chrome sveglia una tab nascosta da un po' solo una
  * volta al minuto: oltre questo silenzio la connessione si considera persa.
  */
 const SILENT_MS = 90_000;
@@ -46,6 +46,7 @@ export class Matches extends DurableObject<Env> {
     const peer: Peer = {
       network: networkOf(address || undefined),
       session: null,
+      get bufferedAmount() { return socket.bufferedAmount; },
       send: (data) => {
         if (socket.readyState === WebSocket.OPEN) socket.send(data);
       },
@@ -67,7 +68,6 @@ export class Matches extends DurableObject<Env> {
     });
     socket.addEventListener("close", () => this.drop(peer));
     socket.addEventListener("error", () => this.drop(peer));
-    this.hub.run();
     this.watch();
     return new Response(null, { status: 101, webSocket: client });
   }

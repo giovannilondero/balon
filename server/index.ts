@@ -38,10 +38,10 @@ Bun.serve<SocketData>({
       ws.data.peer = {
         network: ws.data.network,
         session: null,
+        get bufferedAmount() { return ws.getBufferedAmount(); },
         send: (data) => ws.send(data),
         close: (code, reason) => ws.close(code, reason),
       };
-      hub.run();
     },
     message(ws, raw) {
       if (ws.data.peer) hub.message(ws.data.peer, String(raw));

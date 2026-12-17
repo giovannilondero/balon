@@ -13,10 +13,10 @@ export class Hud {
   private levelChips;
   private text = new Map<string, string>();
 
-  constructor(
-    private net: NetClient,
-    onLeave: () => void,
-  ) {
+  private readonly net: NetClient;
+
+  constructor(net: NetClient, onLeave: () => void) {
+    this.net = net;
     this.minuteChips = chips($("host-minutes"), MATCH_MINUTES, this.hostMinutes, minutesLabel, (m) => (this.hostMinutes = m));
     this.levelChips = chips($("bot-level"), BOT_LEVELS, "medium", levelLabel, (level) => net.send({ t: "botLevel", level }));
     $("bot-controls").addEventListener("click", (e) => {
@@ -60,16 +60,18 @@ export class Hud {
     this.set("clock", clockText);
     clock.classList.toggle("golden", state.match === "running" && state.golden);
 
-    $<HTMLButtonElement>("team-btn").disabled = meId === null || !canSwitchTeam(state.players, state.match, meId);
+    $("team-btn").toggleAttribute("disabled", meId === null || !canSwitchTeam(state.players, state.match, meId));
 
     this.set("notice", state.phase === "kickoff" ? t("hud.kickoff", { team: t(`team.${state.kickoffTeam}`) }) : "");
-    this.set("ping", this.net.ping === null ? "" : `${this.net.ping} ms`);
+    const stalled = this.net.stalled;
+    this.set("ping", stalled ? t("conn.sync") : this.net.ping === null ? "" : `${this.net.ping} ms`);
+    $("ping").classList.toggle("stalled", stalled);
 
     const isHost = room !== null && room.hostId === meId;
     // A fine partita le scelte dell'host stanno nel riepilogo.
     const waiting = state.match === "warmup";
-    $("host-panel").hidden = !(waiting && isHost);
-    $("wait-host").hidden = !(waiting && !isHost);
+    $("host-panel").toggleAttribute("hidden", !(waiting && isHost));
+    $("wait-host").toggleAttribute("hidden", !(waiting && !isHost));
     this.set("start-btn", t("hud.start"));
     const host = state.players.find((p) => p.id === room?.hostId);
     this.set("wait-host", t("hud.waitHost", { name: host?.name ?? t("hud.host") }));

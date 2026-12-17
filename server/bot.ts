@@ -19,11 +19,19 @@ interface LevelParams {
   lookahead: number;
 }
 
+/** Sorgente di numeri casuali in [0, 1); iniettabile per test riproducibili. */
+export type RandomSource = () => number;
+
 const LEVELS: Record<BotLevel, LevelParams> = {
   easy: { thinkEvery: 14, speed: 0.68, aimNoise: 0.35, shootAlign: 0.6, lookahead: 4 },
   medium: { thinkEvery: 7, speed: 0.86, aimNoise: 0.15, shootAlign: 0.8, lookahead: 10 },
   hard: { thinkEvery: 2, speed: 1, aimNoise: 0.05, shootAlign: 0.9, lookahead: 18 },
 };
+
+/** Spostamento della palla in `lookahead` tick, con l'attrito: precalcolato per livello. */
+const TRAVEL = Object.fromEntries(
+  BOT_LEVELS.map((l) => [l, (1 - BALL.damping ** LEVELS[l].lookahead) / (1 - BALL.damping)]),
+) as Record<BotLevel, number>;
 
 const CONTACT = PLAYER.r + BALL.r;
 const HW = FIELD.w / 2;
@@ -37,18 +45,25 @@ export class BotBrain {
   /** Tick passati attaccato alla palla: serve a sbloccare le mischie. */
   private contactTicks = 0;
 
-  constructor(
-    readonly id: string,
-    public level: BotLevel,
-  ) {}
+  readonly id: string;
+  level: BotLevel;
+  private readonly random: RandomSource;
+
+  // Niente parameter properties: `node --test` (type stripping) non le supporta.
+  constructor(id: string, level: BotLevel, random: RandomSource = Math.random) {
+    this.id = id;
+    this.level = level;
+    this.random = random;
+  }
 
   /** Da chiamare a ogni tick, prima della simulazione. */
   update(state: GameState, me: PlayerState) {
     const params = LEVELS[this.level];
     if (state.tick >= this.nextThink) {
       // Un po' di variazione nel tempo di reazione, così più bot non si muovono all'unisono.
-      this.nextThink = state.tick + params.thinkEvery + Math.floor(Math.random() * 3);
-      this.decide(state, me, params);
+      this.nextThink = state.tick + params.thinkEvery + Math.floor(this.random() * 3);
+      if (isFiniteDisc(state.ball) && isFiniteDisc(me)) this.decide(state, me, params);
+      else this.stop();
     }
     // Il calcio parte sulla pressione: un tick premuto, poi rilasciato.
     const kick = this.wantsKick && !me.input.kick;
@@ -65,17 +80,16 @@ export class BotBrain {
 
     const kickoffWait = state.phase === "kickoff" && state.kickoffTeam !== me.team;
     const chaser = closestTo(mates, ball);
-    if (kickoffWait || chaser !== me) return this.support(state, me, mates, params);
+    if (kickoffWait || chaser !== me) return this.support(state, me, mates, chaser, params);
 
     // Palla prevista tra qualche tick (con l'attrito della palla).
-    const t = params.lookahead;
-    const travel = (1 - BALL.damping ** t) / (1 - BALL.damping);
+    const travel = TRAVEL[this.level];
     const bx = ball.x + ball.vx * travel;
     const by = ball.y + ball.vy * travel;
 
     // Dove mirare: dentro la porta, con un errore che dipende dal livello.
-    if (Math.abs(ball.x - me.x) > 200 || Math.random() < 0.05) {
-      this.aimY = (Math.random() - 0.5) * FIELD.goalW * 0.55;
+    if (Math.abs(ball.x - me.x) > 200 || this.random() < 0.05) {
+      this.aimY = (this.random() - 0.5) * FIELD.goalW * 0.55;
     }
     let ax = dir * HW - bx;
     let ay = this.aimY - by;
@@ -84,14 +98,25 @@ export class BotBrain {
     const fromOwnD = Math.hypot(fromOwnX, by);
     if (fromOwnD < 300) {
       const len = Math.hypot(ax, ay);
-      ax = ax / len + (fromOwnX / fromOwnD) * 1.5;
-      ay = ay / len + (by / fromOwnD) * 1.5;
+      // Palla esattamente sul punto di mira o sulla propria porta: niente divisioni per zero.
+      const ux = len > 0 ? ax / len : dir;
+      const uy = len > 0 ? ay / len : 0;
+      const ox = fromOwnD > 0 ? fromOwnX / fromOwnD : dir;
+      const oy = fromOwnD > 0 ? by / fromOwnD : 0;
+      ax = ux + ox * 1.5;
+      ay = uy + oy * 1.5;
     }
-    const noise = (Math.random() - 0.5) * 2 * params.aimNoise;
+    const noise = (this.random() - 0.5) * 2 * params.aimNoise;
     [ax, ay] = rotate(ax, ay, noise);
     const alen = Math.hypot(ax, ay);
-    ax /= alen;
-    ay /= alen;
+    if (alen > 0) {
+      ax /= alen;
+      ay /= alen;
+    } else {
+      // Mira degenere (palla già sul punto di mira): verso la porta avversaria.
+      ax = dir;
+      ay = 0;
+    }
 
     // Punto dietro la palla, sulla linea palla → porta.
     const behindX = bx - ax * (CONTACT + 3);
@@ -127,10 +152,16 @@ export class BotBrain {
   }
 
   /** Chi non va sulla palla copre: un difensore tra palla e porta, gli altri di appoggio. */
-  private support(state: GameState, me: PlayerState, mates: PlayerState[], params: LevelParams) {
+  private support(
+    state: GameState,
+    me: PlayerState,
+    mates: PlayerState[],
+    chaser: PlayerState | undefined,
+    params: LevelParams,
+  ) {
     const dir = me.team === "red" ? 1 : -1;
     const ball = state.ball;
-    const others = mates.filter((p) => p !== closestTo(mates, ball)).sort((a, b) => a.id.localeCompare(b.id));
+    const others = mates.filter((p) => p !== chaser).sort((a, b) => a.id.localeCompare(b.id));
     const role = Math.max(0, others.indexOf(me));
     this.wantsKick = false;
 
@@ -148,13 +179,19 @@ export class BotBrain {
     return this.moveTo(me, { x: ball.x - dir * 160, y: lane * FIELD.h * 0.28 }, params, 0.8);
   }
 
+  private stop() {
+    this.input = { mx: 0, my: 0, kick: false };
+    this.wantsKick = false;
+  }
+
   /** Steering con frenata: punta al bersaglio tenendo conto della velocità attuale. */
   private moveTo(me: PlayerState, target: { x: number; y: number }, params: LevelParams, urgency: number) {
     const brake = 10;
     const dx = target.x - (me.x + me.vx * brake);
     const dy = target.y - (me.y + me.vy * brake);
     const d = Math.hypot(dx, dy);
-    if (d < 3) {
+    // Anche un bersaglio non finito (NaN/Infinity) ferma il bot invece di propagare NaN negli input.
+    if (!(d >= 3) || !Number.isFinite(d)) {
       this.input = { mx: 0, my: 0, kick: false };
       return;
     }
@@ -175,6 +212,10 @@ function closestTo(players: PlayerState[], ball: { x: number; y: number }) {
     }
   }
   return best;
+}
+
+function isFiniteDisc(d: { x: number; y: number; vx: number; vy: number }) {
+  return Number.isFinite(d.x) && Number.isFinite(d.y) && Number.isFinite(d.vx) && Number.isFinite(d.vy);
 }
 
 function homeSpot(me: PlayerState, mates: PlayerState[]) {

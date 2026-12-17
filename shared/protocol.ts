@@ -7,7 +7,7 @@ export const BOT_LEVELS: readonly BotLevel[] = ["easy", "medium", "hard"];
 
 export type ClientMessage =
   /** Primo messaggio: il token permette di riprendere il posto dopo una disconnessione. */
-  | { t: "hello"; token: string }
+  | { t: "hello"; token: string; binary?: 1 }
   | { t: "list" }
   /** cpu: crea la partita con un avversario controllato dal computer. */
   | { t: "create"; name: string; kind: RoomKind; minutes: number; cpu?: BotLevel }
@@ -17,7 +17,7 @@ export type ClientMessage =
    * [mx, my, kick] con mx, my in [-100, 100]. k: il tick da cui vale, già simulato
    * dal client in anticipo; il server lo applica a quel tick (o appena arriva, se è tardi).
    */
-  | { t: "input"; i: [number, number, 0 | 1]; k?: number }
+  | { t: "input"; i: [number, number, 0 | 1]; k?: number; seq?: number }
   | { t: "team" }
   | { t: "start"; minutes?: number }
   /** Solo host: chiude il riepilogo e torna al palleggio libero. */
@@ -40,6 +40,9 @@ export interface RoomSummary {
 }
 
 export interface RoomInfo extends RoomSummary {
+  /** Ordine dei giocatori negli snapshot binari. Aggiornato quando cambia la rosa. */
+  rosterVersion?: number;
+  roster?: { id: string; name: string; bot: boolean }[];
   hostId: string;
   minutes: number;
   bots: Record<Team, number>;
@@ -63,6 +66,10 @@ export interface SnapshotPlayer {
   i: [number, number, 0 | 1];
   /** prevKick e kickArmed della simulazione. */
   pk: boolean;
+  /** Ultimo numero di sequenza applicato dal server, per la riconciliazione. */
+  ack?: number;
+  /** Comandi già noti per i prossimi tick: [delta tick, mx, my, kick]. */
+  future?: [number, number, number, 0 | 1][];
   ka: boolean;
   away: boolean;
   bot: boolean;
