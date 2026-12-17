@@ -144,6 +144,15 @@ const POSTS: { x: number; y: number }[] = [
   { x: FIELD.w / 2, y: FIELD.goalW / 2 },
 ];
 
+/** Distanza massima per calciare, dal centro del giocatore al centro della palla. */
+const KICK_DIST = PLAYER.r + BALL.r + PLAYER.kickReach;
+/**
+ * Prefiltri al quadrato per evitare Math.hypot nei casi lontani dal bordo. Il margine
+ * copre abbondantemente l'errore di arrotondamento: vicino al bordo decide sempre hypot.
+ */
+const KICK_FAR_D2 = (KICK_DIST + 1) * (KICK_DIST + 1);
+const NORM_SAFE_LEN2 = 0.999;
+
 export function createState(): GameState {
   return {
     tick: 0,
@@ -232,6 +241,8 @@ export function startMatch(state: GameState, minutes: number) {
   state.golden = false;
   state.kickoffTeam = Math.random() < 0.5 ? "red" : "blue";
   state.stats = emptyStats();
+  // Il riepilogo della partita precedente non vale più per quella che inizia.
+  state.summary = null;
   for (const p of state.players) statsOf(state, p);
   resetPositions(state);
 }
@@ -241,6 +252,9 @@ export function backToWarmup(state: GameState) {
   state.match = "warmup";
   state.score = { red: 0, blue: 0 };
   state.golden = false;
+  state.timeLeft = 0;
+  // Il riepilogo dell'ultima partita resta consultabile; le statistiche ripartono da zero.
+  state.stats = emptyStats();
   resetPositions(state);
 }
 
@@ -279,10 +293,14 @@ export function step(state: GameState, events: GameEvent[]) {
     const input = frozen ? NO_INPUT : p.input;
     let dx = input.mx / 100;
     let dy = input.my / 100;
-    const len = Math.hypot(dx, dy);
-    if (len > 1) {
-      dx /= len;
-      dy /= len;
+    // Math.hypot è lento: lo si chiama solo vicino o oltre il cerchio unitario,
+    // dove serve il valore esatto. Sotto il margine la lunghezza è sicuramente <= 1.
+    if (dx * dx + dy * dy >= NORM_SAFE_LEN2) {
+      const len = Math.hypot(dx, dy);
+      if (len > 1) {
+        dx /= len;
+        dy /= len;
+      }
     }
     const kick = input.kick;
     const a = kick ? PLAYER.kickingAccel : PLAYER.accel;
@@ -298,8 +316,9 @@ export function step(state: GameState, events: GameEvent[]) {
     if (p.kickArmed) {
       const kx = ball.x - p.x;
       const ky = ball.y - p.y;
-      const d = Math.hypot(kx, ky);
-      if (d > 0 && d <= PLAYER.r + BALL.r + PLAYER.kickReach) {
+      // Scarto rapido (con margine) prima di Math.hypot, che decide il bordo esatto.
+      const d = kx * kx + ky * ky > KICK_FAR_D2 ? Infinity : Math.hypot(kx, ky);
+      if (d > 0 && d <= KICK_DIST) {
         ball.vx += (kx / d) * PLAYER.kickStrength * BALL.invMass;
         ball.vy += (ky / d) * PLAYER.kickStrength * BALL.invMass;
         p.kickArmed = false;
@@ -319,20 +338,22 @@ export function step(state: GameState, events: GameEvent[]) {
     if (running && state.lastTouch !== p.id) statsOf(state, p).touches++;
     state.lastTouch = p.id;
   }
-  for (let i = 0; i < state.players.length; i++) {
-    for (let j = i + 1; j < state.players.length; j++) {
-      const a = state.players[i];
-      const b = state.players[j];
-      collide(a, PLAYER.r, PLAYER.invMass, b, PLAYER.r, PLAYER.invMass, PLAYER.bounce);
+  const ps = state.players;
+  const np = ps.length;
+  for (let i = 0; i < np; i++) {
+    const a = ps[i];
+    for (let j = i + 1; j < np; j++) {
+      collide(a, PLAYER.r, PLAYER.invMass, ps[j], PLAYER.r, PLAYER.invMass, PLAYER.bounce);
     }
   }
   for (const post of POSTS) {
-    const speed = Math.hypot(ball.vx, ball.vy);
-    if (collide({ ...post, vx: 0, vy: 0 }, FIELD.postR, 0, ball, BALL.r, BALL.invMass, BALL.bounce) && speed > 1.5) {
+    // La velocità d'impatto serve solo se c'è contatto: si legge prima di risolverlo.
+    const speed = touching(post, FIELD.postR, ball, BALL.r) ? Math.hypot(ball.vx, ball.vy) : 0;
+    if (collideStatic(post, FIELD.postR, ball, BALL.r, BALL.invMass, BALL.bounce) && speed > 1.5) {
       events.push({ type: "post", tick: state.tick, x: post.x, y: post.y });
     }
-    for (const p of state.players) {
-      collide({ ...post, vx: 0, vy: 0 }, FIELD.postR, 0, p, PLAYER.r, PLAYER.invMass, PLAYER.bounce);
+    for (let i = 0; i < np; i++) {
+      collideStatic(post, FIELD.postR, ps[i], PLAYER.r, PLAYER.invMass, PLAYER.bounce);
     }
   }
 
@@ -350,17 +371,9 @@ export function step(state: GameState, events: GameEvent[]) {
       const holder = state.players.find((p) => p.id === state.lastTouch);
       if (holder) state.stats.possession[holder.team]++;
     }
-    if (running && !state.golden && --state.timeLeft <= 0) {
-      state.timeLeft = 0;
-      if (state.score.red === state.score.blue) {
-        state.golden = true;
-        events.push({ type: "golden", tick: state.tick });
-      } else {
-        endMatch(state, events);
-      }
-    }
     const line = FIELD.w / 2 + BALL.r;
     // A partita finita la palla può finire in rete, ma non è più gol.
+    // Il gol si valuta prima del cronometro: vale anche se entra nell'ultimo tick.
     if (Math.abs(ball.x) > line && state.match !== "ended") {
       const team: Team = ball.x > 0 ? "red" : "blue";
       events.push({ type: "goal", tick: state.tick, team, scorer: state.lastTouch });
@@ -373,8 +386,23 @@ export function step(state: GameState, events: GameEvent[]) {
         if (state.golden) endMatch(state, events);
       }
     }
+    if (state.match === "running" && !state.golden && --state.timeLeft <= 0) {
+      state.timeLeft = 0;
+      if (state.score.red === state.score.blue) {
+        state.golden = true;
+        events.push({ type: "golden", tick: state.tick });
+      } else {
+        endMatch(state, events);
+      }
+    }
   } else if (--state.phaseTimer <= 0) {
-    resetPositions(state);
+    // A partita finita (gol decisivo) la scena resta com'è fino al ritorno al riscaldamento.
+    if (state.match === "ended") {
+      state.phase = "play";
+      state.phaseTimer = 0;
+    } else {
+      resetPositions(state);
+    }
   }
 }
 
@@ -410,8 +438,8 @@ function endMatch(state: GameState, events: GameEvent[]) {
     score: [red, blue],
     golden: state.golden,
     duration: Math.floor(state.stats.playTicks / TICK_RATE),
-    goals: state.stats.goals,
-    players,
+    goals: state.stats.goals.map((g) => ({ ...g })),
+    players: players.map((p) => ({ ...p })),
     possessionRed: held ? Math.round((possession.red / held) * 100) : 50,
     mvpId: mvp && rating(mvp) > 0 ? mvp.id : null,
   };
@@ -447,15 +475,66 @@ function collide(
   const ny = dy / d;
   const total = aInv + bInv;
   const pen = rs - d;
-  a.x -= nx * pen * (aInv / total);
-  a.y -= ny * pen * (aInv / total);
-  b.x += nx * pen * (bInv / total);
-  b.y += ny * pen * (bInv / total);
+  // Stesso ordine delle operazioni della formula estesa: risultati identici al bit.
+  const px = nx * pen;
+  const py = ny * pen;
+  const fa = aInv / total;
+  const fb = bInv / total;
+  a.x -= px * fa;
+  a.y -= py * fa;
+  b.x += px * fb;
+  b.y += py * fb;
   const rv = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
   if (rv < 0) {
     const j = (-(1 + bounce) * rv) / total;
-    a.vx -= j * nx * aInv;
-    a.vy -= j * ny * aInv;
+    const jx = j * nx;
+    const jy = j * ny;
+    a.vx -= jx * aInv;
+    a.vy -= jy * aInv;
+    b.vx += jx * bInv;
+    b.vy += jy * bInv;
+  }
+  return true;
+}
+
+/** Stessa condizione di contatto di `collide`, senza toccare i dischi. */
+function touching(a: { x: number; y: number }, ar: number, b: Disc, br: number) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const d2 = dx * dx + dy * dy;
+  const rs = ar + br;
+  return !(d2 >= rs * rs || d2 === 0);
+}
+
+/**
+ * `collide` contro un disco fermo e fisso (palo): invMass 0, velocità nulla.
+ * Evita di allocare un Disc temporaneo per ogni palo e giocatore a ogni tick;
+ * i calcoli sono quelli di `collide` con aInv = 0 e a.vx = a.vy = 0.
+ */
+function collideStatic(
+  a: { readonly x: number; readonly y: number },
+  ar: number,
+  b: Disc,
+  br: number,
+  bInv: number,
+  bounce: number,
+): boolean {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const d2 = dx * dx + dy * dy;
+  const rs = ar + br;
+  if (d2 >= rs * rs || d2 === 0) return false;
+  const d = Math.sqrt(d2);
+  const nx = dx / d;
+  const ny = dy / d;
+  const total = 0 + bInv;
+  const fb = bInv / total;
+  const pen = rs - d;
+  b.x += nx * pen * fb;
+  b.y += ny * pen * fb;
+  const rv = (b.vx - 0) * nx + (b.vy - 0) * ny;
+  if (rv < 0) {
+    const j = (-(1 + bounce) * rv) / total;
     b.vx += j * nx * bInv;
     b.vy += j * ny * bInv;
   }

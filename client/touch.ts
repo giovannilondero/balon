@@ -3,18 +3,38 @@ import type { Controls } from "./input.ts";
 const STICK_RADIUS = 56;
 const DEADZONE = 0.12;
 
+type TouchControls = Pick<Controls, "setStick" | "setKick">;
+
 /**
  * Stick "flottante" nella metà sinistra (appare dove appoggi il pollice)
  * e pulsante di calcio a destra. Visibile solo su dispositivi touch.
+ *
+ * Ogni via d'uscita di un dito (pointerup/cancel, cattura persa, finestra che
+ * perde il focus o va in background, resize/rotazione, controlli nascosti)
+ * rilascia stick e calcio: altrimenti il giocatore resta a correre o a caricare.
+ * Restituisce una funzione che rilascia tutto e stacca i listener.
  */
-export function setupTouch(root: HTMLElement, controls: Controls) {
+export function setupTouch(root: HTMLElement, controls: TouchControls): () => void {
   const zone = root.querySelector<HTMLElement>("#stick-zone")!;
   const base = root.querySelector<HTMLElement>("#stick-base")!;
   const knob = root.querySelector<HTMLElement>("#stick-knob")!;
   const kick = root.querySelector<HTMLElement>("#kick-btn")!;
 
+  const off: (() => void)[] = [];
+  const on = <E extends Event>(
+    target: EventTarget,
+    type: string,
+    fn: (e: E) => void,
+    options?: AddEventListenerOptions,
+  ) => {
+    target.addEventListener(type, fn as EventListener, options);
+    off.push(() => target.removeEventListener(type, fn as EventListener, options));
+  };
+
   let pointer: number | null = null;
   let origin = { x: 0, y: 0 };
+  /** Dita appoggiate sul calcio: si rilascia solo quando le si alzano tutte. */
+  const kickPointers = new Set<number>();
 
   const placeBase = (x: number, y: number) => {
     base.style.translate = `${x}px ${y}px`;
@@ -26,19 +46,40 @@ export function setupTouch(root: HTMLElement, controls: Controls) {
     knob.style.translate = "0 0";
     base.classList.remove("active");
   };
-  rest();
-  window.addEventListener("resize", rest);
 
-  zone.addEventListener("pointerdown", (e) => {
-    if (pointer !== null) return;
+  const releaseStick = () => {
+    const id = pointer;
+    pointer = null;
+    if (id !== null) tryRelease(zone, id);
+    controls.setStick(0, 0);
+    rest();
+  };
+  const releaseKick = () => {
+    for (const id of [...kickPointers]) tryRelease(kick, id);
+    kickPointers.clear();
+    kick.classList.remove("pressed");
+    controls.setKick(false);
+  };
+  const releaseAll = () => {
+    releaseStick();
+    releaseKick();
+  };
+
+  rest();
+
+  on<PointerEvent>(zone, "pointerdown", (e) => {
+    // Un pointer "vecchio" senza più cattura è un dito perso per strada: lo si sostituisce.
+    if (pointer !== null && zone.hasPointerCapture?.(pointer) !== false) return;
     pointer = e.pointerId;
-    zone.setPointerCapture(e.pointerId);
+    trySetCapture(zone, e.pointerId);
     origin = { x: e.clientX, y: e.clientY };
     placeBase(origin.x, origin.y);
+    knob.style.translate = "0 0";
     base.classList.add("active");
+    controls.setStick(0, 0);
     navigator.vibrate?.(5);
   });
-  zone.addEventListener("pointermove", (e) => {
+  on<PointerEvent>(zone, "pointermove", (e) => {
     if (e.pointerId !== pointer) return;
     let dx = e.clientX - origin.x;
     let dy = e.clientY - origin.y;
@@ -55,40 +96,81 @@ export function setupTouch(root: HTMLElement, controls: Controls) {
     const clampedLen = Math.min(len, STICK_RADIUS);
     controls.setStick((dx / clampedLen) * strength, (dy / clampedLen) * strength);
   });
-  const release = (e: PointerEvent) => {
-    if (e.pointerId !== pointer) return;
-    pointer = null;
-    controls.setStick(0, 0);
-    rest();
+  const stickUp = (e: PointerEvent) => {
+    if (e.pointerId === pointer) releaseStick();
   };
-  zone.addEventListener("pointerup", release);
-  zone.addEventListener("pointercancel", release);
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) on(zone, type, stickUp);
 
-  const kickDown = (e: PointerEvent) => {
+  on<PointerEvent>(kick, "pointerdown", (e) => {
     e.preventDefault();
-    kick.setPointerCapture(e.pointerId);
+    trySetCapture(kick, e.pointerId);
+    const first = kickPointers.size === 0;
+    kickPointers.add(e.pointerId);
     kick.classList.add("pressed");
     controls.setKick(true);
-    navigator.vibrate?.(12);
-  };
-  const kickUp = () => {
+    if (first) navigator.vibrate?.(12);
+  });
+  const kickUp = (e: PointerEvent) => {
+    if (!kickPointers.delete(e.pointerId) || kickPointers.size > 0) return;
     kick.classList.remove("pressed");
     controls.setKick(false);
   };
-  kick.addEventListener("pointerdown", kickDown);
-  kick.addEventListener("pointerup", kickUp);
-  kick.addEventListener("pointercancel", kickUp);
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) on(kick, type, kickUp);
 
-  // Safari iOS ignora user-scalable=no e, con tap ripetuti sul calcio, zooma
-  // comunque: bloccare i touch nativi sui controlli (i pointer event arrivano lo stesso)
-  // e il pinch, che Safari espone come gesturestart.
+  // Dita "perse": app in background, focus altrove, rotazione dello schermo.
+  on(window, "blur", releaseAll);
+  on(window, "pagehide", releaseAll);
+  on(window, "resize", releaseAll);
+  on(document, "visibilitychange", () => {
+    if (document.visibilityState === "hidden") releaseAll();
+  });
+
+  // Controlli nascosti a metà gesto (gol, fine partita, uscita): niente pointerup garantito.
+  // Alla ricomparsa si riposiziona lo stick: da nascosto il layout era vuoto.
+  let wasHidden = root.hidden;
+  const observer =
+    typeof MutationObserver === "undefined"
+      ? null
+      : new MutationObserver(() => {
+          if (root.hidden === wasHidden) return;
+          wasHidden = root.hidden;
+          releaseAll();
+        });
+  observer?.observe(root, { attributes: true, attributeFilter: ["hidden"] });
+
+  // Limita il blocco dello zoom di Safari alle partite con i comandi visibili.
   const block = (e: Event) => e.preventDefault();
   for (const el of [zone, kick]) {
-    el.addEventListener("touchstart", block, { passive: false });
-    el.addEventListener("touchend", block, { passive: false });
+    on(el, "touchstart", block, { passive: false });
+    on(el, "touchend", block, { passive: false });
   }
-  document.addEventListener("gesturestart", block);
-  document.addEventListener("dblclick", block);
+  for (const type of ["gesturestart", "dblclick"]) {
+    on(document, type, (e) => {
+      if (!root.hidden) block(e);
+    });
+  }
+
+  return () => {
+    observer?.disconnect();
+    for (const remove of off.splice(0)) remove();
+    releaseAll();
+  };
+}
+
+function trySetCapture(el: HTMLElement, id: number) {
+  try {
+    el.setPointerCapture(id);
+  } catch {
+    // Pointer già sparito (es. dito alzato prima dell'handler): nessuna cattura.
+  }
+}
+
+function tryRelease(el: HTMLElement, id: number) {
+  try {
+    if (el.hasPointerCapture?.(id)) el.releasePointerCapture(id);
+  } catch {
+    // Già rilasciata.
+  }
 }
 
 export const isTouchDevice = () => matchMedia("(pointer: coarse)").matches;

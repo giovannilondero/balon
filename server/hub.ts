@@ -1,7 +1,9 @@
 // Stanze, sessioni e loop di gioco, indipendenti dal trasporto:
 // `index.ts` li serve con Bun, `worker.ts` da un Durable Object su Cloudflare.
 import { backToWarmup, MATCH_MINUTES, MAX_PLAYERS, NO_INPUT, startMatch, switchTeam, TICK_RATE } from "../shared/game.ts";
-import type { BotLevel, ClientMessage, RoomKind, ServerMessage } from "../shared/protocol.ts";
+import { parseClientMessage } from "../shared/messages.ts";
+import { encodeSnapshot, SNAPSHOT_VERSION } from "../shared/snapshot.ts";
+import type { BotLevel, RoomKind, ServerMessage } from "../shared/protocol.ts";
 import type { NetworkId } from "./network.ts";
 import { BOT_LEVELS } from "./bot.ts";
 import { newCode, Room } from "./rooms.ts";
@@ -17,39 +19,48 @@ const MESSAGE_MAX = 1024;
 /** Un browser connesso, qualunque sia il server che lo regge. */
 export interface Peer {
   readonly network: NetworkId;
+  /** Byte ancora da inviare sul socket, se il trasporto espone il dato. */
+  readonly bufferedAmount?: number;
   session: Session | null;
-  send(data: string): void;
+  send(data: string | ArrayBuffer): void;
   close(code: number, reason: string): void;
 }
 
 interface Session {
   id: string;
   token: string;
+  binary: boolean;
   ws: Peer | null;
   room: Room | null;
   graceTimer: ReturnType<typeof setTimeout> | null;
 }
 
 export class Hub {
+  private readonly invalid = new WeakSet<Peer>();
   private readonly rooms = new Map<string, Room>();
   private readonly sessions = new Map<string, Session>();
   /** Chi riceve gli aggiornamenti di ogni stanza (anche chi è in attesa di riconnessione). */
   private readonly members = new Map<Room, Set<Session>>();
+  private tickAt = 0;
   private loop: ReturnType<typeof setInterval> | null = null;
 
   message(ws: Peer, raw: string) {
     if (raw.length > MESSAGE_MAX) return;
-    let msg: ClientMessage;
-    try {
-      msg = JSON.parse(raw);
-    } catch {
+    const msg = parseClientMessage(raw);
+    if (!msg) {
+      // Non loggare il contenuto (può includere il token) né inondare i log.
+      if (!this.invalid.has(ws)) console.warn("Messaggio WebSocket non valido");
+      this.invalid.add(ws);
       return;
     }
-    // JSON valido non vuol dire un oggetto: con `null` leggere `msg.t` farebbe crollare il server.
-    if (typeof msg !== "object" || msg === null) return;
-    if (msg.t === "hello") return this.hello(ws, String(msg.token ?? ""));
-    if (msg.t === "ping") return send(ws, { t: "pong", c: Number(msg.c), a: ws.session?.room?.state.tick });
+    if (msg.t === "hello") return this.hello(ws, msg.token, msg.binary === SNAPSHOT_VERSION);
     const session = ws.session;
+    if (session && session.ws !== ws) return;
+    if (msg.t === "ping") {
+      const room = session?.room;
+      const fraction = Math.max(0, Math.min(1, (performance.now() - this.tickAt) / DT));
+      return send(ws, { t: "pong", c: msg.c, a: room ? room.state.tick + fraction : undefined });
+    }
     if (!session) return;
 
     switch (msg.t) {
@@ -64,8 +75,8 @@ export class Hub {
         return send(ws, { t: "left" });
       case "input": {
         const room = session.room;
-        if (room?.player(session.id) && Array.isArray(msg.i)) {
-          room.queueInput(session.id, { mx: clampAxis(msg.i[0]), my: clampAxis(msg.i[1]), kick: msg.i[2] === 1 }, msg.k);
+        if (room?.player(session.id)) {
+          room.queueInput(session.id, { mx: clampAxis(msg.i[0]), my: clampAxis(msg.i[1]), kick: msg.i[2] === 1 }, msg.k, msg.seq);
         }
         return;
       }
@@ -76,7 +87,7 @@ export class Hub {
         return;
       case "start": {
         const room = session.room;
-        if (!room || room.hostId !== session.id) return;
+        if (!room || room.hostId !== session.id || room.state.match === "running") return;
         if (msg.minutes && (MATCH_MINUTES as readonly number[]).includes(msg.minutes)) room.minutes = msg.minutes;
         startMatch(room.state, room.minutes);
         room.push({ type: "start", tick: room.state.tick + 1 });
@@ -120,33 +131,61 @@ export class Hub {
     }, GRACE_MS);
   }
 
-  /**
-   * Avvia il loop a passo fisso; si ferma da solo quando non resta nessuno
-   * (né sessioni né stanze). setInterval non è preciso, quindi accumuliamo il tempo.
-   */
-  run() {
+  /** L'orologio serve solo se ci sono stanze. Si avvia alla prima creazione,
+   * anche se il primo hello è arrivato molto dopo l'apertura del socket. */
+  private run() {
     if (this.loop) return;
     let last = performance.now();
+    this.tickAt = last;
     let acc = 0;
     this.loop = setInterval(() => {
       const now = performance.now();
       acc = Math.min(acc + now - last, DT * 10);
       last = now;
-      while (acc >= DT) {
-        acc -= DT;
-        for (const room of this.rooms.values()) {
+      const steps = Math.floor(acc / DT);
+      if (!steps) return;
+      acc -= steps * DT;
+      this.tickAt = now - acc;
+      for (const room of this.rooms.values()) {
+        for (let i = 0; i < steps; i++) {
           if (room.tick()) this.broadcastRoom(room);
-          if (room.state.tick % SNAPSHOT_EVERY === 0) this.publish(room, JSON.stringify(room.snapshot()));
+        }
+        // Dopo un rallentamento inviamo solo lo stato più recente, con tutti
+        // gli eventi. Un calcio o un gol parte anche fra due snapshot periodici.
+        if (steps >= SNAPSHOT_EVERY || room.state.tick % SNAPSHOT_EVERY === 0 || room.needsSnapshot) {
+          this.publishSnapshot(room);
         }
       }
-      if (this.sessions.size === 0 && this.rooms.size === 0 && this.loop) {
+      if (!this.rooms.size && this.loop) {
         clearInterval(this.loop);
         this.loop = null;
       }
     }, DT / 2);
   }
 
-  private hello(ws: Peer, token: string) {
+  private publishSnapshot(room: Room) {
+    const snap = room.snapshot();
+    let binary: ArrayBuffer | null | undefined;
+    let json: string | undefined;
+    for (const session of this.members.get(room) ?? []) {
+      if (!session.ws) continue;
+      // Una coda di circa sei stati è già ~200 ms di ritardo a 30 Hz.
+      // Si possono saltare gli stati intermedi, mai gol, calci o fischi.
+      const budget = 6 * (session.binary ? 40 + snap.players.length * 24 : 200 + snap.players.length * 230);
+      if (!snap.events.length && (session.ws.bufferedAmount ?? 0) > budget) continue;
+      if (session.binary && binary === undefined) {
+        try {
+          binary = encodeSnapshot(snap, room.rosterVersion);
+        } catch (error) {
+          console.error("Snapshot non codificabile", error);
+          binary = null;
+        }
+      }
+      session.ws.send(session.binary && binary ? binary : (json ??= JSON.stringify(snap)));
+    }
+  }
+
+  private hello(ws: Peer, token: string, binary: boolean) {
     // Un hello per connessione (il client lo manda solo all'apertura): cambiando token
     // una connessione sola terrebbe in vita sessioni, e stanze con i loro bot, senza limite.
     if (ws.session) return;
@@ -157,9 +196,10 @@ export class Hub {
       session.graceTimer = null;
       if (session.ws && session.ws !== ws) session.ws.close(4000, "Session opened elsewhere");
     } else {
-      session = { id: crypto.randomUUID().slice(0, 8), token, ws: null, room: null, graceTimer: null };
+      session = { id: crypto.randomUUID().slice(0, 8), token, binary, ws: null, room: null, graceTimer: null };
       this.sessions.set(token, session);
     }
+    session.binary = binary;
     session.ws = ws;
     ws.session = session;
     send(ws, { t: "welcome", id: session.id });
@@ -168,6 +208,8 @@ export class Hub {
     const room = session.room;
     const p = room?.player(session.id);
     if (room && p) {
+      room.clearInputs(session.id);
+      p.input = NO_INPUT;
       p.away = false;
       send(ws, { t: "joined", room: room.info() });
     } else {
@@ -187,6 +229,7 @@ export class Hub {
       session.id,
     );
     this.rooms.set(room.code, room);
+    this.run();
     this.members.set(room, new Set());
     console.log(`# ${room.code} creata (${room.kind}, rete ${room.networkKey})`);
     this.enter(ws, session, room, name);
@@ -204,7 +247,10 @@ export class Hub {
     if (room.kind === "local" && room.networkKey !== ws.network.key) {
       return send(ws, { t: "error", code: "room-local-only" });
     }
-    if (session.room === room) return send(ws, { t: "joined", room: room.info() });
+    if (session.room === room) {
+      room.clearInputs(session.id);
+      return send(ws, { t: "joined", room: room.info() });
+    }
     if (room.humans >= MAX_PLAYERS) return send(ws, { t: "error", code: "room-full" });
     const name = cleanName(rawName);
     if (!name) return send(ws, { t: "error", code: "name-required" });

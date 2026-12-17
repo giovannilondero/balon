@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { BALL, FIELD, PLAYER, type Team } from "../shared/game.ts";
 import type { RenderPlayer, RenderState } from "./net.ts";
 
@@ -20,6 +21,14 @@ interface PlayerView {
   away: boolean;
 }
 
+// Geometrie condivise: una sola copia in GPU per tutti i giocatori/effetti.
+// Non vanno mai liberate con dispose() (vedi removeObject).
+const PLAYER_HEIGHT = 12;
+const BODY_GEO = new THREE.CylinderGeometry(PLAYER.r, PLAYER.r, PLAYER_HEIGHT, 48);
+const CAP_GEO = new THREE.CircleGeometry(PLAYER.r * 0.68, 48);
+const KICK_RING_GEO = new THREE.TorusGeometry(PLAYER.r + 1.2, 1.5, 10, 48);
+const EFFECT_GEO = new THREE.RingGeometry(0.8, 1, 40);
+
 interface Effect {
   mesh: THREE.Mesh<THREE.RingGeometry, THREE.MeshBasicMaterial>;
   age: number;
@@ -32,6 +41,8 @@ export class GameScene {
   private camera = new THREE.PerspectiveCamera(36, 1, 10, 6000);
   private ball: THREE.Mesh;
   private ballPrev: { x: number; y: number } | null = null;
+  private ballAxis = new THREE.Vector3();
+  private seen = new Set<string>();
   private players = new Map<string, PlayerView>();
   private meMarker: THREE.Mesh;
   private effects: Effect[] = [];
@@ -39,6 +50,7 @@ export class GameScene {
   private cameraBase = new THREE.Vector3();
   private lookTarget = new THREE.Vector3(0, 0, 25);
   private cameraX = 0;
+  private idle = false;
 
   constructor(container: HTMLElement) {
     this.renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -47,6 +59,7 @@ export class GameScene {
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.05;
+    this.renderer.domElement.addEventListener("webglcontextrestored", () => { this.idle = false; });
     container.appendChild(this.renderer.domElement);
 
     this.scene.background = new THREE.Color(0x0a1410);
@@ -55,8 +68,7 @@ export class GameScene {
     this.addLights();
     this.addPitch();
     this.addBoards();
-    this.addGoal(-1);
-    this.addGoal(1);
+    this.addGoals();
 
     this.ball = makeBall();
     this.scene.add(this.ball);
@@ -122,36 +134,65 @@ export class GameScene {
     const oz = HH + FIELD.margin + 6;
     const body = new THREE.MeshStandardMaterial({ color: 0x1b2430, roughness: 0.6 });
     const led = new THREE.MeshStandardMaterial({ color: 0x0, emissive: 0x39d98a, emissiveIntensity: 1.4 });
+    // Tutti i cartelloni in un'unica mesh (e tutte le strisce in un'altra):
+    // 2 draw call invece di 8, più 1 invece di 4 nel passaggio ombre.
+    const bodies: THREE.BufferGeometry[] = [];
+    const strips: THREE.BufferGeometry[] = [];
     const add = (x: number, z: number, len: number, alongX: boolean) => {
       const geo = alongX ? new THREE.BoxGeometry(len, 16, 8) : new THREE.BoxGeometry(8, 16, len);
-      const m = new THREE.Mesh(geo, body);
-      m.position.set(x, 8, z);
-      m.castShadow = m.receiveShadow = true;
-      this.scene.add(m);
+      bodies.push(geo.translate(x, 8, z));
       const stripGeo = alongX ? new THREE.BoxGeometry(len, 3, 8.4) : new THREE.BoxGeometry(8.4, 3, len);
-      const strip = new THREE.Mesh(stripGeo, led);
-      strip.position.set(x, 13, z);
-      this.scene.add(strip);
+      strips.push(stripGeo.translate(x, 13, z));
     };
     add(0, -oz, ox * 2 + 8, true);
     add(0, oz, ox * 2 + 8, true);
     add(-ox, 0, oz * 2, false);
     add(ox, 0, oz * 2, false);
+    const m = new THREE.Mesh(mergeAndDispose(bodies), body);
+    m.castShadow = m.receiveShadow = true;
+    this.scene.add(m);
+    this.scene.add(new THREE.Mesh(mergeAndDispose(strips), led));
   }
 
-  private addGoal(side: -1 | 1) {
+  /**
+   * Entrambe le porte: tutti i pali in una sola mesh e tutte le reti in un solo
+   * LineSegments (2 draw call + 1 ombra invece di 18 + 16).
+   */
+  private addGoals() {
+    const bars: THREE.BufferGeometry[] = [];
+    const pts: number[] = [];
+    for (const side of [-1, 1] as const) this.buildGoal(side, bars, pts);
+
+    const posts = new THREE.Mesh(
+      mergeAndDispose(bars),
+      new THREE.MeshStandardMaterial({ color: 0xf5f5f5, roughness: 0.3, metalness: 0.2 }),
+    );
+    posts.castShadow = true;
+    this.scene.add(posts);
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.Float32BufferAttribute(pts, 3));
+    const net = new THREE.LineSegments(
+      geo,
+      new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.45 }),
+    );
+    this.scene.add(net);
+  }
+
+  private buildGoal(side: -1 | 1, bars: THREE.BufferGeometry[], pts: number[]) {
     const x0 = side * HW;
     const x1 = side * (HW + FIELD.goalDepth);
-    const postMat = new THREE.MeshStandardMaterial({ color: 0xf5f5f5, roughness: 0.3, metalness: 0.2 });
     const r = FIELD.postR * 0.6;
 
+    const up = new THREE.Vector3(0, 1, 0);
+    const dir = new THREE.Vector3();
+    const q = new THREE.Quaternion();
     const bar = (from: THREE.Vector3, to: THREE.Vector3, radius: number) => {
       const len = from.distanceTo(to);
-      const m = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, len, 16), postMat);
-      m.position.copy(from).add(to).multiplyScalar(0.5);
-      m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), to.clone().sub(from).normalize());
-      m.castShadow = true;
-      this.scene.add(m);
+      q.setFromUnitVectors(up, dir.subVectors(to, from).normalize());
+      const geo = new THREE.CylinderGeometry(radius, radius, len, 16).applyQuaternion(q);
+      const mid = dir.addVectors(from, to).multiplyScalar(0.5);
+      bars.push(geo.translate(mid.x, mid.y, mid.z));
     };
     const v = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
     bar(v(x0, 0, -GW), v(x0, GOAL_H, -GW), r);
@@ -165,7 +206,6 @@ export class GameScene {
     bar(v(x1, GOAL_H * 0.7, -GW), v(x1, GOAL_H * 0.7, GW), 1.2);
 
     // Rete: griglie di linee su retro, lati e tetto.
-    const pts: number[] = [];
     const grid = (o: THREE.Vector3, u: THREE.Vector3, w: THREE.Vector3, nu: number, nw: number) => {
       for (let i = 0; i <= nu; i++) {
         const a = o.clone().addScaledVector(u, i / nu);
@@ -185,16 +225,10 @@ export class GameScene {
       grid(v(x0, 0, z), v(x1 - x0, 0, 0), v(0, backH, 0), 6, 4);
     }
     grid(v(x0, GOAL_H, -GW), v(0, 0, GW * 2), v(x1 - x0, backH - GOAL_H, 0), 24, 5);
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute("position", new THREE.Float32BufferAttribute(pts, 3));
-    const net = new THREE.LineSegments(
-      geo,
-      new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.45 }),
-    );
-    this.scene.add(net);
   }
 
   private resize() {
+    this.idle = false;
     const w = innerWidth;
     const h = innerHeight;
     this.renderer.setSize(w, h);
@@ -232,11 +266,16 @@ export class GameScene {
   }
 
   update(state: RenderState, meId: string | null, dt: number) {
+    // Nella lobby il campo è statico. Ridisegna solo dopo un resize o quando
+    // finisce la transizione dalla partita precedente.
+    const empty = state.players.length === 0;
+    if (empty && this.idle) return;
     this.updateBall(state.ball);
     this.updatePlayers(state.players, meId);
     this.updateEffects(dt);
     this.updateCamera(state.ball.x, dt);
     this.renderer.render(this.scene, this.camera);
+    this.idle = empty && this.effects.length === 0 && this.shake === 0 && Math.abs(this.cameraX) < 0.1;
   }
 
   private updateBall(b: { x: number; y: number }) {
@@ -247,15 +286,19 @@ export class GameScene {
       const dist = Math.hypot(dx, dz);
       // Rotolamento senza strisciare: asse = su × direzione, angolo = distanza / raggio.
       if (dist > 0.001 && dist < 80) {
-        const axis = new THREE.Vector3(dz / dist, 0, -dx / dist);
-        this.ball.rotateOnWorldAxis(axis, dist / BALL.r);
+        this.ballAxis.set(dz / dist, 0, -dx / dist);
+        this.ball.rotateOnWorldAxis(this.ballAxis, dist / BALL.r);
       }
+      this.ballPrev.x = b.x;
+      this.ballPrev.y = b.y;
+    } else {
+      this.ballPrev = { x: b.x, y: b.y };
     }
-    this.ballPrev = { x: b.x, y: b.y };
   }
 
   private updatePlayers(list: RenderPlayer[], meId: string | null) {
-    const seen = new Set<string>();
+    const seen = this.seen;
+    seen.clear();
     this.meMarker.visible = false;
     for (const p of list) {
       seen.add(p.id);
@@ -287,7 +330,7 @@ export class GameScene {
 
   kickEffect(x: number, y: number, team: Team | undefined) {
     const mesh = new THREE.Mesh(
-      new THREE.RingGeometry(0.8, 1, 40),
+      EFFECT_GEO,
       new THREE.MeshBasicMaterial({ color: team ? TEAM_COLORS[team] : 0xffffff, transparent: true }),
     );
     mesh.rotation.x = -Math.PI / 2;
@@ -301,19 +344,21 @@ export class GameScene {
   }
 
   private updateEffects(dt: number) {
-    this.effects = this.effects.filter((e) => {
+    // Compattazione in place: nessun array nuovo per frame.
+    let n = 0;
+    for (const e of this.effects) {
       e.age += dt;
       const t = e.age / e.life;
       if (t >= 1) {
         this.scene.remove(e.mesh);
-        e.mesh.geometry.dispose();
-        e.mesh.material.dispose();
-        return false;
+        e.mesh.material.dispose(); // la geometria è condivisa (EFFECT_GEO)
+        continue;
       }
       e.mesh.scale.setScalar(BALL.r + t * 40);
       e.mesh.material.opacity = 1 - t;
-      return true;
-    });
+      this.effects[n++] = e;
+    }
+    this.effects.length = n;
   }
 
   private updateCamera(ballX: number, dt: number) {
@@ -330,11 +375,21 @@ export class GameScene {
   }
 }
 
+/** Unisce le geometrie in una sola e libera i pezzi originali. */
+function mergeAndDispose(geos: THREE.BufferGeometry[]) {
+  const merged = mergeGeometries(geos);
+  for (const g of geos) g.dispose();
+  return merged;
+}
+
+/**
+ * Libera materiali e texture; le geometrie no: quelle dei giocatori sono
+ * condivise e quella degli Sprite è un singleton interno di three.js.
+ */
 function removeObject(scene: THREE.Scene, obj: THREE.Object3D) {
   scene.remove(obj);
   obj.traverse((o) => {
     if (o instanceof THREE.Mesh || o instanceof THREE.Sprite) {
-      o.geometry.dispose();
       const mat = o.material as THREE.Material & { map?: THREE.Texture | null };
       mat.map?.dispose();
       mat.dispose();
@@ -346,11 +401,11 @@ function removeObject(scene: THREE.Scene, obj: THREE.Object3D) {
 function makePlayer(team: Team, name: string, away: boolean): PlayerView {
   const group = new THREE.Group();
   const color = new THREE.Color(TEAM_COLORS[team]);
-  const height = 12;
+  const height = PLAYER_HEIGHT;
   const fade = away ? { transparent: true, opacity: 0.35 } : {};
 
   const body = new THREE.Mesh(
-    new THREE.CylinderGeometry(PLAYER.r, PLAYER.r, height, 48),
+    BODY_GEO,
     new THREE.MeshStandardMaterial({ color, roughness: 0.35, metalness: 0.1, ...fade }),
   );
   body.position.y = height / 2;
@@ -358,7 +413,7 @@ function makePlayer(team: Team, name: string, away: boolean): PlayerView {
   group.add(body);
 
   const cap = new THREE.Mesh(
-    new THREE.CircleGeometry(PLAYER.r * 0.68, 48),
+    CAP_GEO,
     new THREE.MeshStandardMaterial({ color: color.clone().lerp(new THREE.Color(0xffffff), 0.35), roughness: 0.4, ...fade }),
   );
   cap.rotation.x = -Math.PI / 2;
@@ -366,7 +421,7 @@ function makePlayer(team: Team, name: string, away: boolean): PlayerView {
   group.add(cap);
 
   const kickRing = new THREE.Mesh(
-    new THREE.TorusGeometry(PLAYER.r + 1.2, 1.5, 10, 48),
+    KICK_RING_GEO,
     new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 0.15 }),
   );
   kickRing.rotation.x = Math.PI / 2;
@@ -402,9 +457,13 @@ function makeLabel(text: string) {
   return sprite;
 }
 
-/** Pallone classico: 12 pentagoni neri sui vertici di un icosaedro, via vertex color. */
+/**
+ * Pallone classico: 12 pentagoni neri sui vertici di un icosaedro.
+ * Il motivo è cotto in una texture equirettangolare (lineare, stessi valori dei
+ * vecchi vertex color) su una sfera leggera: ~960 triangoli invece di 12.500,
+ * disegnati due volte a frame (scena + ombra).
+ */
 function makeBall() {
-  const geo = new THREE.IcosahedronGeometry(BALL.r, 24);
   const phi = (1 + Math.sqrt(5)) / 2;
   const dirs: THREE.Vector3[] = [];
   for (const a of [-1, 1]) {
@@ -414,18 +473,35 @@ function makeBall() {
   }
   dirs.forEach((d) => d.normalize());
 
-  const pos = geo.attributes.position;
-  const colors = new Float32Array(pos.count * 3);
+  // Texel (i, j) -> direzione, con la stessa parametrizzazione UV di SphereGeometry
+  // (DataTexture non ha flipY: la riga 0 è uv.y = 0, cioè il polo sud).
+  const W = 512;
+  const H = 256;
+  const data = new Uint8Array(W * H * 4);
   const v = new THREE.Vector3();
-  for (let i = 0; i < pos.count; i++) {
-    v.fromBufferAttribute(pos, i).normalize();
-    let best = -1;
-    for (const d of dirs) best = Math.max(best, v.dot(d));
-    const c = best > 0.94 ? 0.06 : best > 0.93 ? 0.4 : 0.96;
-    colors.set([c, c, c], i * 3);
+  for (let j = 0; j < H; j++) {
+    const theta = (1 - (j + 0.5) / H) * Math.PI;
+    for (let i = 0; i < W; i++) {
+      const u = ((i + 0.5) / W) * Math.PI * 2;
+      v.set(-Math.cos(u) * Math.sin(theta), Math.cos(theta), Math.sin(u) * Math.sin(theta));
+      let best = -1;
+      for (const d of dirs) best = Math.max(best, v.dot(d));
+      const c = Math.round((best > 0.94 ? 0.06 : best > 0.93 ? 0.4 : 0.96) * 255);
+      const k = (j * W + i) * 4;
+      data[k] = data[k + 1] = data[k + 2] = c;
+      data[k + 3] = 255;
+    }
   }
-  geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-  const ball = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.4 }));
+  const tex = new THREE.DataTexture(data, W, H);
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.generateMipmaps = true;
+  tex.needsUpdate = true;
+
+  const ball = new THREE.Mesh(
+    new THREE.SphereGeometry(BALL.r, 32, 16),
+    new THREE.MeshStandardMaterial({ map: tex, roughness: 0.4 }),
+  );
   ball.castShadow = true;
   return ball;
 }

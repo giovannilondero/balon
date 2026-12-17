@@ -14,10 +14,12 @@ export class Lobby {
   private cpuLevel: BotLevel = "medium";
   private poll: ReturnType<typeof setInterval> | null = null;
 
-  constructor(
-    private net: NetClient,
-    private beforeJoin: () => void,
-  ) {
+  private readonly net: NetClient;
+  private readonly beforeJoin: () => void;
+
+  constructor(net: NetClient, beforeJoin: () => void) {
+    this.net = net;
+    this.beforeJoin = beforeJoin;
     const name = $<HTMLInputElement>("name");
     // "Giocatore" era il nome di ripiego delle versioni precedenti: va scelto di nuovo.
     const saved = localStorage.getItem("balon:name") ?? "";
