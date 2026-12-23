@@ -104,6 +104,22 @@ test("kick hold: pressing early arms it, one kick per press, rearm needs release
   assert.equal(kicks(run(state)).length, 1);
 });
 
+test("movimento originale: accelerazione, inerzia e rilascio del calcio", () => {
+  const { state, players: [p] } = scene([{ x: 0, y: 120 }]);
+  let x = 0, vx = 0;
+  for (const [mx, kick, ticks] of [[100, false, 60], [-100, false, 30], [-100, true, 15], [0, false, 60]] as const) {
+    p.input = { mx, my: 0, kick };
+    for (let i = 0; i < ticks; i++) {
+      vx += mx / 100 * (kick ? 0.085 : 0.13);
+      x += vx;
+      vx *= 0.96;
+      run(state);
+      assert.equal(p.x, x);
+      assert.equal(p.vx, vx);
+    }
+  }
+});
+
 test("kicking slows acceleration", () => {
   const { state, players } = scene([
     { x: -300, y: 0 },

@@ -11,6 +11,11 @@
 // JSON arrotondato come a git HEAD (server/rooms.ts) contro il binario di encodeSnapshot.
 // Gli snapshot extra inviati fuori cadenza per gli eventi non sono contati.
 
+import { Random } from "@typeonce/ritmo";
+import { Predictor } from "../client/predict.ts";
+import { Room } from "../server/rooms.ts";
+import { SNAPSHOT_EVERY } from "../shared/cadence.ts";
+import { createSimulation } from "../shared/sim/index.ts";
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 import * as current from "../shared/game.ts";
@@ -24,24 +29,15 @@ const SIZES = [2, 6, 10] as const;
 const ROUNDS = 31;
 const WARMUP_ROUNDS = 5;
 const TICKS_PER_ROUND = 20_000;
-const SNAPSHOT_EVERY = 2;
+
 const SNAPSHOTS_PER_SECOND = current.TICK_RATE / SNAPSHOT_EVERY;
 const NAMES = ["Giulia", "Marco", "Francesca", "Alessandro", "Chiara", "Lorenzo", "Sofia", "Matteo", "Beatrice", "Riccardo"];
-
-/** mulberry32: deterministico, indipendente da Math.random. */
-function prng(seed: number) {
-  return () => {
-    seed = (seed + 0x6d2b79f5) | 0;
-    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 const hexId = (rand: () => number) => Math.floor(rand() * 0x100000000).toString(16).padStart(8, "0");
 
 function setup(game: Game, n: number, seed: number) {
-  const rand = prng(seed);
+  const rng = Random.make(seed);
+  const rand = () => rng.next();
   const state = game.createState();
   for (let k = 0; k < n; k++) game.addPlayer(state, hexId(rand), NAMES[k]);
   return { state, rand };
@@ -177,4 +173,36 @@ for (const n of SIZES) {
       `  binario ${p.binary.toFixed(0).padStart(4)} B (${kbs(p.binary)} kB/s)  ${(p.binary / p.json * 100).toFixed(0)}%` +
       `  [${p.count} snapshot, ${p.kicks} calci]`,
   );
+}
+
+// Misura anche i percorsi effettivi. Ogni campione è la media di un blocco
+// per non confondere la risoluzione del timer con il tempo di un singolo tick.
+function measure(run: () => void) {
+  const samples = [];
+  for (let round = 0; round < ROUNDS + WARMUP_ROUNDS; round++) {
+    const start = process.hrtime.bigint();
+    for (let i = 0; i < 500; i++) run();
+    if (round >= WARMUP_ROUNDS) samples.push(Number(process.hrtime.bigint() - start) / 500_000);
+  }
+  return median(samples).toFixed(2);
+}
+
+console.log("\nRitmo: mediana µs per tick server con vista e per correzione client con replay di 12 tick");
+for (const n of SIZES) {
+  const room = new Room("TEST", "Ada", "online", "test", 2, "p0", createSimulation(42));
+  for (let i = 0; i < n; i++) room.add("p" + i, NAMES[i]);
+  room.request({ type: "start", minutes: 10 });
+  const server = measure(() => {
+    room.tick();
+    if (room.needsSnapshot || room.state.tick % SNAPSHOT_EVERY === 0) room.snapshot();
+  });
+  const predictor = new Predictor();
+  const base = room.snapshot();
+  let tick = base.tick;
+  const replay = measure(() => {
+    tick += SNAPSHOT_EVERY;
+    predictor.receive({ ...base, tick });
+    predictor.sample(tick + 12, "p0", 1 / 30);
+  });
+  console.log(`  ${String(n).padStart(2)} giocatori  server ${server} µs  client ${replay} µs`);
 }

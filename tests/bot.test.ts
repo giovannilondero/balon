@@ -1,21 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { BotBrain, type BotLevel } from "../server/bot.ts";
-import { addPlayer, BALL, createState, FIELD, PLAYER, step, type GameEvent, type GameState, type PlayerState } from "../shared/game.ts";
+import { Random } from "@typeonce/ritmo";
+import { BotBrain } from "../shared/sim/bot.ts";
+import { addPlayer, BALL, createState, FIELD, PLAYER, step, type BotLevel, type GameEvent, type PlayerState } from "../shared/game.ts";
 
 const CONTACT = PLAYER.r + BALL.r;
 const HW = FIELD.w / 2;
 
-/** PRNG deterministico (mulberry32) per test riproducibili. */
 function seeded(seed: number) {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
+  const rng = Random.make(seed);
+  return () => rng.next();
 }
 
 /** Sempre 0.5: rumore di mira nullo e mira al centro della porta. */

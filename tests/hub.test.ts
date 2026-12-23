@@ -708,3 +708,50 @@ test("dopo un blocco del server si recuperano i tick con un solo invio", (t) => 
   assert.equal(host.last("snap").tick, 8);
   assert.equal(host.last("snap").events[0].type, "start");
 });
+
+test("una simulazione guasta si ferma senza saltare i tick delle altre stanze", (t) => {
+  const { connect, create, join, runTicks, msg } = setup(t);
+  const a = connect("a").peer;
+  const guest = connect("ospite").peer;
+  const code = create(a);
+  join(guest, code);
+  const b = connect("b").peer;
+  create(b);
+  const error = t.mock.method(console, "error", () => {});
+  const failed = t.mock.method(a.session!.room!, "tick", () => { throw new Error("tick fallito"); });
+
+  runTicks(6);
+  assert.equal(failed.mock.callCount(), 1);
+  assert.equal(error.mock.callCount(), 1);
+  assert.equal(b.last("snap").tick, 6);
+  for (const peer of [a, guest]) {
+    assert.equal(peer.session?.room, null);
+    assert.equal(peer.of("left").length, 1);
+  }
+  msg(b, { t: "list" });
+  assert.deepEqual(b.last("rooms").rooms.map(r => r.code), [b.last("joined").room.code]);
+  create(a);
+  runTicks(4);
+  assert.equal(a.last("snap").tick, 4);
+  assert.equal(b.last("snap").tick, 10);
+});
+
+test("un errore di invio riguarda solo il socket, il posto resta recuperabile", (t) => {
+  const { hub, connect, create, join, runTicks, reconnect } = setup(t);
+  const a = connect("a").peer;
+  const b = connect("b").peer;
+  const code = create(a);
+  join(b, code);
+  t.mock.method(console, "error", () => {});
+  t.mock.method(a, "send", () => { throw new Error("socket chiuso"); });
+
+  runTicks(2);
+  assert.equal(a.closed[0].code, 1011);
+  assert.equal(b.last("snap").tick, 2);
+  hub.close(a);
+  const next = reconnect("a").peer;
+  assert.equal(next.last("joined").room.code, code);
+  runTicks(2);
+  assert.equal(next.last("snap").tick, 4);
+  assert.equal(b.last("snap").tick, 4);
+});

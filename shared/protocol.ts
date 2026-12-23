@@ -1,9 +1,7 @@
-import type { GameEvent, GameState, MatchSummary, PlayerStats, Team } from "./game.ts";
+import type { BotLevel, GameEvent, GameState, MatchSummary, PlayerStats, Team } from "./game.ts";
 
 export type RoomKind = "local" | "online";
-
-export type BotLevel = "easy" | "medium" | "hard";
-export const BOT_LEVELS: readonly BotLevel[] = ["easy", "medium", "hard"];
+export { BOT_LEVELS, type BotLevel } from "./game.ts";
 
 export type ClientMessage =
   /** Primo messaggio: il token permette di riprendere il posto dopo una disconnessione. */
@@ -15,9 +13,10 @@ export type ClientMessage =
   | { t: "leave" }
   /**
    * [mx, my, kick] con mx, my in [-100, 100]. k: il tick da cui vale, già simulato
-   * dal client in anticipo; il server lo applica a quel tick (o appena arriva, se è tardi).
+   * dal client in anticipo. Con asap il cambio del tasto calcio entra al primo
+   * tick libero e k resta il riferimento per scartare i tap obsoleti.
    */
-  | { t: "input"; i: [number, number, 0 | 1]; k?: number; seq?: number }
+  | { t: "input"; i: [number, number, 0 | 1]; k?: number; seq?: number; asap?: true }
   | { t: "team" }
   | { t: "start"; minutes?: number }
   /** Solo host: chiude il riepilogo e torna al palleggio libero. */

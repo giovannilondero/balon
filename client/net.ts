@@ -2,6 +2,7 @@ import type { GameEvent } from "../shared/game.ts";
 import type { ClientMessage, RoomInfo, RoomSummary, ServerMessage, Snapshot } from "../shared/protocol.ts";
 import { parseServerMessage } from "../shared/messages.ts";
 import { decodeSnapshot, SNAPSHOT_VERSION } from "../shared/snapshot.ts";
+import { Playback } from "./playback.ts";
 import { MatchClock } from "./clock.ts";
 import { t } from "./i18n.ts";
 import type { InputTuple } from "./input.ts";
@@ -21,11 +22,11 @@ export class NetClient {
   onRooms: (rooms: RoomSummary[], network: "lan" | "internet") => void = () => {};
   onRoom: (room: RoomInfo | null) => void = () => {};
   onError: (message: string) => void = () => {};
-  onEvent: (e: GameEvent, predicted: boolean) => void = () => {};
-  onPredictedKick: Predictor["onKick"] = () => {};
+  onEvent: (e: GameEvent) => void = () => {};
 
   private ws: WebSocket | null = null;
   private token = sessionToken();
+  private playback = new Playback();
   private predictor = new Predictor();
   private events: GameEvent[] = [];
   private clock = new MatchClock();
@@ -36,10 +37,10 @@ export class NetClient {
   private lastPing = 0;
   private joinedAt = 0;
   private retry = 0;
+  private kickUntil = 0;
   private lastInput: InputTuple | null = null;
 
   constructor() {
-    this.predictor.onKick = (kick) => this.onPredictedKick(kick);
     this.open();
     setInterval(() => {
       const now = performance.now();
@@ -113,6 +114,10 @@ export class NetClient {
   }
 
   input(i: InputTuple) {
+    // Rendi visibile anche un tap che inizia e finisce tra due frame.
+    // Questo illumina solo il disco locale. Impatto e audio restano confermati.
+    const kickChanged = i[2] !== (this.lastInput?.[2] ?? 0);
+    if (kickChanged && i[2]) this.kickUntil = performance.now() + 70;
     this.lastInput = i;
     if (!this.room || this.status !== "online") return;
     const now = performance.now();
@@ -125,7 +130,7 @@ export class NetClient {
     const tick = this.clock.inputTick(now);
     const k = tick === undefined ? undefined
       : this.predictor.record(tick, { mx: i[0], my: i[1], kick: i[2] === 1 }, seq);
-    this.send({ t: "input", i, k, seq });
+    this.send({ t: "input", i, k, seq, asap: kickChanged || undefined });
   }
 
   send(msg: ClientMessage) {
@@ -187,8 +192,10 @@ export class NetClient {
   private resetTiming() {
     this.predictor.reset();
     this.events = [];
+    this.playback = new Playback();
     this.clock = new MatchClock();
     this.seq = 0;
+    this.kickUntil = 0;
   }
 
   private receiveSnapshot(msg: Snapshot) {
@@ -199,7 +206,9 @@ export class NetClient {
     if (resuming) {
       this.predictor.reset();
       this.events = [];
+      this.playback = new Playback();
     }
+    this.playback.receive(msg, now);
     this.predictor.receive(msg, this.room.rosterVersion === undefined);
     if (resuming) {
       if (this.lastInput) this.input(this.lastInput);
@@ -214,13 +223,15 @@ export class NetClient {
   }
 
   sample(now: number, dt: number): RenderState | null {
-    for (const e of this.events) {
-      const predicted = e.type === "kick" && e.id === this.id && this.predictor.confirmKick(e.tick);
-      this.onEvent(e, predicted);
-    }
-    this.events.length = 0;
     const target = this.clock.sample(now);
-    return target === null ? null : this.predictor.sample(target, this.id, dt);
+    if (target === null) return null;
+    const predicted = this.predictor.sample(target, this.id, dt);
+    if (!predicted) return null;
+    const { frame, tick } = this.playback.sample(now, predicted, this.id);
+    const me = frame.players.find(p => p.id === this.id);
+    if (me && frame.match !== "ended" && this.lastInput) me.k = !!this.lastInput[2] || now < this.kickUntil;
+    while (this.events.length && this.events[0].tick <= tick) this.onEvent(this.events.shift()!);
+    return frame;
   }
 }
 

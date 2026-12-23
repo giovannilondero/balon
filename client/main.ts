@@ -1,3 +1,4 @@
+import { BrowserTickSource } from "@typeonce/ritmo-browser";
 import { NetClient, type RenderState } from "./net.ts";
 import { GameScene } from "./scene.ts";
 import { Controls } from "./input.ts";
@@ -81,11 +82,10 @@ net.onRoom = (room) => {
 
 const names = new Map<string, { name: string; team: "red" | "blue" }>();
 
-net.onPredictedKick = (e) => scene.kickEffect(e.x, e.y, names.get(e.id)?.team);
-net.onEvent = (e, predicted) => {
+net.onEvent = (e) => {
   switch (e.type) {
     case "kick":
-      if (!predicted) scene.kickEffect(e.x, e.y, names.get(e.id)?.team);
+      scene.kickEffect(e.x, e.y, names.get(e.id)?.team);
       return playKick();
     case "post":
       return playPost();
@@ -107,11 +107,10 @@ net.onEvent = (e, predicted) => {
   }
 };
 
-let prev = performance.now();
-function frame(now: number) {
-  const dt = Math.min(0.1, (now - prev) / 1000);
-  prev = now;
-  const state = (net.room && net.sample(performance.now(), dt)) || IDLE;
+BrowserTickSource.make(window).subscribe(({ deltaMS }) => {
+  const now = performance.now();
+  const dt = Math.min(0.1, deltaMS / 1000);
+  const state = (net.room && net.sample(now, dt)) || IDLE;
   names.clear();
   for (const p of state.players) names.set(p.id, p);
   if (net.room) hud.update(state, net.room, net.id);
@@ -122,6 +121,4 @@ function frame(now: number) {
   const hidden = !(net.room && touch && state.match === "running" && !showSummary);
   touchPanel.toggleAttribute("hidden", hidden);
   scene.update(state, net.id, dt);
-  requestAnimationFrame(frame);
-}
-requestAnimationFrame(frame);
+});

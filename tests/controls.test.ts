@@ -49,7 +49,7 @@ beforeEach(() => {
 const pointer = (type: string, pointerId: number, clientX = 0, clientY = 0) =>
   Object.assign(new Event(type, { cancelable: true }), { pointerId, clientX, clientY });
 
-const key = (type: string, code: string) => Object.assign(new Event(type, { cancelable: true }), { code, repeat: false });
+const key = (type: string, code: string) => Object.assign(new Event(type, { cancelable: true }), { code, key: code === "Space" ? " " : code, repeat: false });
 
 function setup() {
   const inputs: InputTuple[] = [];
@@ -225,4 +225,21 @@ describe("keyboard controls", () => {
     win.dispatchEvent(key("keyup", "KeyW"));
     assert.deepEqual(t.last(), [100, 0, 0]);
   });
+});
+
+test("la tastiera lascia le scorciatoie al browser e invia un solo cambio squadra per pressione", () => {
+  let switches = 0;
+  const controls = new Controls(() => {}, () => switches++);
+  controls.enabled = true;
+  const shortcut = Object.assign(key("keydown", "KeyT"), { ctrlKey: true });
+  win.dispatchEvent(shortcut);
+  assert.equal(shortcut.defaultPrevented, false);
+  assert.equal(switches, 0);
+  win.dispatchEvent(key("keyup", "KeyT"));
+  win.dispatchEvent(key("keydown", "KeyT"));
+  win.dispatchEvent(Object.assign(key("keydown", "KeyT"), { repeat: true }));
+  assert.equal(switches, 1);
+  controls.enabled = false;
+  win.dispatchEvent(key("keydown", "KeyT"));
+  assert.equal(switches, 1);
 });
