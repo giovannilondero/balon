@@ -8,6 +8,7 @@ import type { ClientMessage, RoomInfo, RoomSummary, ServerMessage, Snapshot } fr
 import { Finite, Team, BotLevel, Match, Phase, Pair, list, PlayerStats, MatchSummary } from "./sim/data.ts";
 
 const RoomKind = Schema.Literals(["local", "online"]);
+const TeamSize = Finite.check(Schema.isInt(), Schema.isBetween({ minimum: 1, maximum: 5 }));
 const Bit = Schema.Literals([0, 1]);
 const Input = Schema.mutable(Schema.Tuple([Finite, Finite, Bit]));
 
@@ -22,6 +23,7 @@ export const ClientMessageSchema = Schema.Union([
     kind: RoomKind,
     minutes: Finite,
     cpu: Schema.optionalKey(BotLevel),
+    teamSize: Schema.optionalKey(TeamSize),
   }),
   Schema.Struct({ t: Schema.Literal("join"), name: Schema.String, code: Schema.String }),
   Schema.Struct({ t: Schema.Literal("leave") }),
@@ -49,6 +51,7 @@ const RoomSummarySchema = Schema.Struct({
   players: Finite,
   cpu: Finite,
   max: Finite,
+  teamSize: Schema.optionalKey(TeamSize),
   match: Match,
 });
 

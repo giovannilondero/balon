@@ -40,7 +40,8 @@ export const Field = Descriptor.ConstructedResource(codec(S.Struct({
 })))("Balon/Field");
 
 export type Intent =
-  | { type: "join"; id: string; name: string; cpuTeam?: TeamId }
+  /** replace: prende il posto (slot, squadra, posizione e velocità) di chi ha quell'id. */
+  | { type: "join"; id: string; name: string; cpuTeam?: TeamId; replace?: string }
   | { type: "leave" | "team"; id: string }
   | { type: "presence"; id: string; away: boolean }
   | { type: "level"; level: Difficulty }

@@ -36,7 +36,7 @@ export const BOT_LEVELS = ["easy", "medium", "hard"] as const;
 export type BotLevel = typeof BOT_LEVELS[number];
 
 export const MAX_PLAYERS = 10;
-export const MATCH_MINUTES = [2, 3, 5, 10] as const;
+export const MATCH_MINUTES = [1, 2, 3, 5, 10] as const;
 
 const GOAL_PAUSE_TICKS = Clock.duration(STEP, 2.5).steps;
 /** Se nessuno batte il calcio d'inizio entro questo tempo, si gioca comunque. */

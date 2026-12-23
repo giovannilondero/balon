@@ -7,8 +7,12 @@ export type ClientMessage =
   /** Primo messaggio: il token permette di riprendere il posto dopo una disconnessione. */
   | { t: "hello"; token: string; binary?: 1 }
   | { t: "list" }
-  /** cpu: crea la partita con un avversario controllato dal computer. */
-  | { t: "create"; name: string; kind: RoomKind; minutes: number; cpu?: BotLevel }
+  /**
+   * cpu: crea la partita con un avversario controllato dal computer.
+   * Con teamSize (1–5) le squadre sono fisse: le CPU occupano i posti liberi al livello
+   * `cpu`, la partita parte subito e chi entra prende il posto di una CPU.
+   */
+  | { t: "create"; name: string; kind: RoomKind; minutes: number; cpu?: BotLevel; teamSize?: number }
   | { t: "join"; name: string; code: string }
   | { t: "leave" }
   /**
@@ -35,6 +39,8 @@ export interface RoomSummary {
   /** Quanti dei giocatori sono bot. */
   cpu: number;
   max: number;
+  /** Solo per le stanze a squadre fisse: giocatori per squadra. */
+  teamSize?: number;
   match: GameState["match"];
 }
 

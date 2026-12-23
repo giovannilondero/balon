@@ -100,6 +100,29 @@ authoritative tick and compare checksums after 600 further ticks. A save covers 
 simulation, including the CPU memory and random generator. Sessions, input queues and
 acknowledgements belong to the transport. Rooms still live in memory and end on deployment.
 
+## Fixed-team rooms
+
+A client can create a room with `teamSize` (an integer from 1 to 5); room summaries report
+`teamSize` for these rooms. The host takes the first red seat, the server fills every other seat
+with a bot at the requested level (medium when none is given) and starts the match immediately.
+Rooms created without `teamSize` keep the earlier warm-up flow. `max` is `2 × teamSize`.
+
+A person who joins a fixed-team room while a bot is playing takes over that bot's seat through a lobby
+request, without advancing a tick. The first guest replaces a blue bot and later guests alternate
+between the teams with the most bots. Only the seat changes hands: the team, position and velocity
+of the replaced bot stay where they were, the new player starts with neutral input, and the ball,
+score, clock and other players are untouched. The roster version increments. When a person leaves,
+or their 20-second disconnect grace ends, a bot in the same slot takes the seat back the same way
+as long as another person remains; otherwise the room closes. The room is full when no bot is
+left: joining checks the number of people against `max`.
+
+With fixed teams, a `team` request is ignored (the hub answers `team-switch-locked`) and the host's
+bot add/remove requests leave the roster unchanged.
+
+The client opens its WebSocket on demand: `NetClient` no longer connects on construction, offline
+matches never open a socket, and the menu connects when it needs the server to list, create or
+join a room.
+
 ## Reproduce the comparison
 
 Run from the root with dependencies installed. The baseline uses the original game, room and client

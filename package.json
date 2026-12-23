@@ -21,8 +21,7 @@
     "@typeonce/ritmo": "0.30.0",
     "@typeonce/ritmo-browser": "0.30.0",
     "@typeonce/ritmo-math": "0.30.0",
-    "effect": "^4.2.1",
-    "three": "^0.187.0"
+    "effect": "^4.2.1"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",
@@ -32,7 +31,6 @@
     "@typeonce/oxlint-plugin-ritmo": "0.30.0",
     "@typeonce/ritmo-devtools": "0.30.0",
     "@types/bun": "^1.4.5",
-    "@types/three": "^0.187.0",
     "concurrently": "^10.1.0",
     "oxlint": "1.98.0",
     "typescript": "^7.0.2",

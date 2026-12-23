@@ -2,10 +2,10 @@
 // `index.ts` li serve con Bun, `worker.ts` da un Durable Object su Cloudflare.
 import { FixedLoop, Result } from "@typeonce/ritmo";
 import { SNAPSHOT_EVERY } from "../shared/cadence.ts";
-import { MATCH_MINUTES, MAX_PLAYERS, STEP, TICK_RATE } from "../shared/game.ts";
+import { MATCH_MINUTES, STEP, TICK_RATE } from "../shared/game.ts";
 import { parseClientMessage } from "../shared/messages.ts";
 import { encodeSnapshot, SNAPSHOT_VERSION } from "../shared/snapshot.ts";
-import { BOT_LEVELS, type BotLevel, type RoomKind, type ServerMessage } from "../shared/protocol.ts";
+import { BOT_LEVELS, type ClientMessage, type ServerMessage } from "../shared/protocol.ts";
 import type { NetworkId } from "./network.ts";
 import { newCode, Room } from "./rooms.ts";
 
@@ -14,6 +14,7 @@ const GRACE_MS = 20_000;
 const DT = 1000 / TICK_RATE;
 /** Il messaggio più lungo del client sta ben sotto: oltre è spazzatura o un attacco. */
 const MESSAGE_MAX = 1024;
+type Creation = Extract<ClientMessage, { t: "create" }>;
 
 /** Un browser connesso, qualunque sia il server che lo regge. */
 export interface Peer {
@@ -66,7 +67,7 @@ export class Hub {
       case "list":
         return this.sendRooms(ws);
       case "create":
-        return this.create(ws, session, msg.name, msg.kind, msg.minutes, msg.cpu);
+        return this.create(ws, session, msg);
       case "join":
         return this.joinByCode(ws, session, msg.name, String(msg.code ?? ""));
       case "leave":
@@ -250,8 +251,9 @@ export class Hub {
     }
   }
 
-  private create(ws: Peer, session: Session, rawName: string, kind: RoomKind, minutes: number, cpu?: BotLevel) {
-    const name = cleanName(rawName);
+  private create(ws: Peer, session: Session, options: Creation) {
+    const { kind, minutes, cpu, teamSize } = options;
+    const name = cleanName(options.name);
     if (!name) return send(ws, { t: "error", code: "name-required" });
     const room = new Room(
       newCode((c) => this.rooms.has(c)),
@@ -265,8 +267,8 @@ export class Hub {
     this.run();
     this.members.set(room, new Set());
     console.log(`# ${room.code} creata (${room.kind}, rete ${room.networkKey})`);
-    this.enter(ws, session, room, name);
-    if (cpu && BOT_LEVELS.includes(cpu)) {
+    this.enter(ws, session, room, name, options);
+    if (!teamSize && cpu && BOT_LEVELS.includes(cpu)) {
       room.setBotLevel(cpu);
       const me = room.player(session.id);
       room.addBot(me?.team === "red" ? "blue" : "red");
@@ -284,16 +286,17 @@ export class Hub {
       room.clearInputs(session.id);
       return send(ws, { t: "joined", room: room.info() });
     }
-    if (room.humans >= MAX_PLAYERS) return send(ws, { t: "error", code: "room-full" });
+    if (room.humans >= room.max) return send(ws, { t: "error", code: "room-full" });
     const name = cleanName(rawName);
     if (!name) return send(ws, { t: "error", code: "name-required" });
     this.enter(ws, session, room, name);
   }
 
-  private enter(ws: Peer, session: Session, room: Room, name: string) {
+  private enter(ws: Peer, session: Session, room: Room, name: string, setup?: Creation) {
     this.leave(session);
     session.room = room;
     room.add(session.id, name);
+    if (setup?.teamSize) room.startTeams(setup.teamSize, setup.cpu);
     this.members.get(room)?.add(session);
     send(ws, { t: "joined", room: room.info() });
     this.broadcastRoom(room);

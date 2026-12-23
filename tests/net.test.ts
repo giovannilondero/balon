@@ -616,3 +616,65 @@ test("la palla mantiene la cadenza quando il giocatore è vicino ma arriva solo 
     last = x;
   }
 });
+
+test("senza connessione automatica il socket si apre solo con connect, una volta", () => {
+  const client = new NetClient(false);
+  assert.equal(sockets().length, 0);
+
+  client.connect();
+  assert.equal(sockets().length, 1);
+  const ws = last();
+  assert.equal(ws.url, "ws://balon.test/ws");
+
+  client.connect();
+  assert.equal(sockets().length, 1);
+  ws.open();
+  assert.equal(ws.of("hello").length, 1);
+});
+
+test("disconnect ferma heartbeat e riconnessioni e azzera stanza e id", () => {
+  const client = create();
+  const ws = inMatch(client);
+  const statuses: string[] = [];
+  client.onStatus = (s) => statuses.push(s);
+  client.onRoom = () => assert.fail("disconnect non deve chiamare onRoom");
+
+  client.disconnect();
+  assert.equal(client.room, null);
+  assert.equal(client.id, null);
+  assert.equal(ws.readyState, FakeSocket.CLOSED);
+
+  advance(6000);
+  assert.equal(sockets().length, 1);
+  assert.deepEqual(statuses, []);
+});
+
+test("disconnect annulla anche una riconnessione in attesa", () => {
+  const client = create();
+  last().drop();
+  assert.equal(client.status, "offline");
+
+  client.disconnect();
+  advance(6000);
+  assert.equal(sockets().length, 1);
+  assert.equal(client.room, null);
+  assert.equal(client.id, null);
+});
+
+test("disconnect(true) cambia il token inviato nel prossimo hello", () => {
+  const client = create();
+  const ws = last();
+  ws.open();
+  const old = ws.of("hello")[0]!.token;
+
+  client.disconnect(true);
+  const fresh = sessionStore.getItem("balon:token");
+  assert.ok(fresh);
+  assert.notEqual(fresh, old);
+
+  client.connect();
+  const next = last();
+  assert.notEqual(next, ws);
+  next.open();
+  assert.equal(next.of("hello")[0]!.token, fresh);
+});

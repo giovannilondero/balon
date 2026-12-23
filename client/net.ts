@@ -40,9 +40,17 @@ export class NetClient {
   private kickUntil = 0;
   private lastInput: InputTuple | null = null;
 
-  constructor() {
+  private reconnect: ReturnType<typeof setTimeout> | null = null;
+  private heartbeat: ReturnType<typeof setInterval> | null = null;
+
+  constructor(autoConnect = true) {
+    if (autoConnect) this.connect();
+  }
+
+  connect() {
+    if (this.ws || this.heartbeat !== null) return;
     this.open();
-    setInterval(() => {
+    this.heartbeat = setInterval(() => {
       const now = performance.now();
       if (this.status !== "online") return;
       // In background i timer possono restare sospesi per un minuto.
@@ -53,6 +61,25 @@ export class NetClient {
         if (now - this.lastPing >= period - 5) this.probe();
       }
     }, 50);
+  }
+
+  disconnect(forget = false) {
+    if (this.heartbeat !== null) clearInterval(this.heartbeat);
+    if (this.reconnect !== null) clearTimeout(this.reconnect);
+    if (this.rejoinTimer !== null) clearTimeout(this.rejoinTimer);
+    this.heartbeat = this.reconnect = this.rejoinTimer = null;
+    const ws = this.ws;
+    this.ws = null;
+    ws?.close();
+    this.room = null;
+    this.id = null;
+    this.lastInput = null;
+    this.retry = 0;
+    this.resetTiming();
+    if (forget) {
+      sessionStorage.removeItem("balon:token");
+      this.token = sessionToken();
+    }
   }
 
   get stalled() {
@@ -71,6 +98,7 @@ export class NetClient {
     this.ws = ws;
     ws.binaryType = "arraybuffer";
     ws.onopen = () => {
+      if (this.ws !== ws) return;
       this.retry = 0;
       ws.send(JSON.stringify({ t: "hello", token: this.token, binary: this.binary ? SNAPSHOT_VERSION : undefined } satisfies ClientMessage));
     };
@@ -88,7 +116,7 @@ export class NetClient {
       }
       // Riconnessione con backoff: il server ci tiene il posto per qualche secondo.
       const delay = Math.min(5000, 300 * 2 ** this.retry++);
-      setTimeout(() => this.open(), delay);
+      this.reconnect = setTimeout(() => this.open(), delay);
     };
     ws.onmessage = ({ data }) => {
       if (this.ws !== ws) return;

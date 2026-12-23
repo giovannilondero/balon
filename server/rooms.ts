@@ -23,6 +23,8 @@ export class Room {
   /** Comandi arrivati in anticipo, ognuno col tick da cui vale. */
   private queued = new Map<string, Command[]>();
   private applied = new Map<string, number>();
+  /** Una CPU per posto fisso, con la propria identità anche dopo più cambi. */
+  private slots?: { id: string; name: string; cpuTeam: Team }[];
 
   readonly code: string;
   readonly hostName: string;
@@ -45,9 +47,15 @@ export class Room {
   }
 
   request(intent: Intent) {
-    const size = this.state.players.length;
+    if (this.slots && intent.type === "team") return;
+    if (this.slots && intent.type === "presence") this.urgent = true;
+    const before = this.state.players;
     this.sim.request(intent);
-    if (this.state.players.length !== size) this.rosterVersion++;
+    const after = this.state.players;
+    if (after.length !== before.length || after.some((p, i) => p.id !== before[i].id)) {
+      this.rosterVersion++;
+      if (this.slots) this.urgent = true;
+    }
     this.collectEvents();
   }
 
@@ -55,8 +63,10 @@ export class Room {
     this.events.push(...this.sim.events());
   }
 
+  get max() { return this.slots?.length ?? MAX_PLAYERS; }
+
   get full() {
-    return this.state.players.length >= MAX_PLAYERS;
+    return this.state.players.length >= this.max;
   }
 
   /** Giocatori umani (connessi o in attesa di riconnessione). */
@@ -64,18 +74,39 @@ export class Room {
     return this.state.players.length - this.sim.view().bots.length;
   }
 
+  /** L'host occupa già il primo posto rosso. Completa la rosa prima di annunciarla. */
+  startTeams(size: number, level: BotLevel = "medium") {
+    this.setBotLevel(level);
+    const prefix = newBotId();
+    this.slots = Array.from({ length: 2 * size }, (_, i) => {
+      const cpuTeam: Team = i % 2 ? "blue" : "red";
+      const name = botName(cpuTeam, i ? Math.ceil(i / 2) : size);
+      return { id: `${prefix}-${i}`, name, cpuTeam };
+    });
+    for (const bot of this.slots.slice(1)) this.request({ type: "join", ...bot });
+    this.request({ type: "start", minutes: this.minutes });
+  }
+
   add(id: string, name: string) {
     // Se è piena di CPU, un bot lascia il posto a una persona.
     if (this.full) {
       const counts = this.botCounts();
-      if (counts.red + counts.blue > 0) this.removeBot(counts.red >= counts.blue ? "red" : "blue");
+      const team = counts.red >= counts.blue ? "red" : "blue";
+      if (this.slots) {
+        const bot = this.slots.find(b => b.cpuTeam === team && this.isBot(b.id));
+        if (bot) this.request({ type: "join", id, name, replace: bot.id });
+        return;
+      }
+      if (counts.red + counts.blue > 0) this.removeBot(team);
     }
     this.request({ type: "join", id, name });
   }
 
   /** Rimuove il giocatore; se era l'host passa il ruolo a un'altra persona. */
   remove(id: string) {
-    this.request({ type: "leave", id });
+    const bot = this.slots?.[this.state.players.findIndex(p => p.id === id)];
+    if (bot && this.humans > 1) this.request({ type: "join", ...bot, replace: id });
+    else this.request({ type: "leave", id });
     this.clearInputs(id);
     if (this.hostId === id) {
       const people = this.state.players.filter((p) => !this.isBot(p.id));
@@ -85,12 +116,13 @@ export class Room {
   }
 
   addBot(team: Team) {
-    if (this.full) return;
+    if (this.slots || this.full) return;
     const id = newBotId();
     this.request({ type: "join", id, name: botName(team, this.botCounts()[team] + 1), cpuTeam: team });
   }
 
   removeBot(team: Team) {
+    if (this.slots) return;
     const bot = this.state.players.findLast((p) => p.team === team && this.isBot(p.id));
     if (!bot) return;
     this.request({ type: "leave", id: bot.id });
@@ -175,7 +207,8 @@ export class Room {
       kind: this.kind,
       players: this.state.players.length,
       cpu: this.sim.view().bots.length,
-      max: MAX_PLAYERS,
+      max: this.max,
+      ...(this.slots && { teamSize: this.max / 2 }),
       match: this.state.match,
     };
   }

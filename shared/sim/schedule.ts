@@ -23,8 +23,26 @@ const Lobby = Game.System("Balon/Lobby", {
       resources.level.set(intent.level);
       return;
     case "join": {
+      if (state.players.some(p => p.id === intent.id)) return;
+      if (intent.replace !== undefined) {
+        const index = state.players.findIndex(p => p.id === intent.replace);
+        if (index < 0) return;
+        const out = state.players[index];
+        const player = {
+          ...out, id: intent.id, name: intent.name, input: NO_INPUT, prevKick: false, kickArmed: false, away: false,
+        };
+        for (const { count, entities, slot } of queries.roster.each()) {
+          for (let i = 0; i < count; i++) {
+            if (slot[i] === index) commands.despawn(entities[i]);
+          }
+        }
+        if (intent.cpuTeam) commands.spawn(Game.Command.spawn([Player, player], [Slot, index], [Cpu, idleBrain()]));
+        else commands.spawn(Game.Command.spawn([Player, player], [Slot, index]));
+        state.players[index] = player;
+        return;
+      }
       const slot = state.players.length;
-      if (slot >= MAX_PLAYERS || state.players.some(p => p.id === intent.id)) return;
+      if (slot >= MAX_PLAYERS) return;
       const player = addPlayer(state, intent.id, intent.name, intent.cpuTeam);
       if (intent.cpuTeam) commands.spawn(Game.Command.spawn([Player, player], [Slot, slot], [Cpu, idleBrain()]));
       else commands.spawn(Game.Command.spawn([Player, player], [Slot, slot]));

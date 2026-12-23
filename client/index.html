@@ -13,63 +13,25 @@
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="stylesheet" href="./style.css" />
+    <link rel="stylesheet" href="./room.css" />
+    <link rel="stylesheet" href="./chooser.css" />
   </head>
   <body>
-    <div id="game"></div>
-
-    <main id="home">
-      <div class="panel">
-        <h1>Bal<span>ó</span>n</h1>
-
-        <label class="field">
-          <span data-i18n="home.name.label">Your name</span>
-          <input id="name" data-i18n-placeholder="home.name.placeholder" placeholder="What's your name?" maxlength="16" autocomplete="off" required />
-        </label>
-
-        <section id="invite" aria-labelledby="invite-label" hidden>
-          <p><span id="invite-label" data-i18n="home.invite">You've been invited to match</span> <strong id="invite-code"></strong></p>
-          <button id="invite-join" class="primary" data-i18n="home.join">Join</button>
-        </section>
-
-        <section>
-          <h2 data-i18n="home.rooms.title">Matches on your network</h2>
-          <ul id="room-list"></ul>
-          <p id="room-empty" class="muted" data-i18n="home.rooms.empty">No local matches. Create one!</p>
-        </section>
-
-        <section>
-          <h2 data-i18n="home.create.title">Create a match</h2>
-          <div class="segmented" id="kind">
-            <button type="button" data-value="local" class="on" data-i18n="home.kind.local">Local network</button>
-            <button type="button" data-value="online" data-i18n="home.kind.online">Online with code</button>
-          </div>
-          <p class="muted" id="kind-hint"></p>
-          <div class="chips" id="minutes"></div>
-          <button id="create" class="primary" data-i18n="home.create">Create match</button>
-        </section>
-
-        <section>
-          <h2 data-i18n="home.training">Practice</h2>
-          <div class="chips" id="cpu-level"></div>
-          <button id="vs-cpu" data-i18n="home.vsCpu">Play against the CPU</button>
-        </section>
-
-        <form id="join-code">
-          <input id="code" aria-label="Code" data-i18n-aria-label="home.code.placeholder" data-i18n-placeholder="home.code.placeholder" placeholder="Code" maxlength="4" autocomplete="off" autocapitalize="characters" />
-          <button type="submit" data-i18n="home.join">Join</button>
-        </form>
-
-        <section id="install" hidden>
-          <h2 data-i18n="home.install.title">Install the app</h2>
-          <p class="muted" id="install-hint" data-i18n="home.install.hint">Add it to your Home Screen: it opens full screen, without the browser bars.</p>
-          <button id="install-app" data-i18n="home.install.button">Install Balón</button>
-        </section>
-
-        <p id="conn" class="muted"></p>
-
-        <div class="chips" id="lang"></div>
+    <div id="stage">
+      <canvas id="game" width="1600" height="900" aria-hidden="true"></canvas>
+      <div id="loading" role="status">
+        <strong><i class="stripe"></i>Balón</strong>
+        <progress aria-label="Balón"></progress>
       </div>
-    </main>
+      <div id="local-actions" hidden></div>
+      <output id="local-status" class="sr" aria-live="polite"></output>
+    </div>
+
+    <main id="chooser" hidden></main>
+    <aside id="install" hidden>
+      <p class="muted" id="install-hint" data-i18n="home.install.hint"></p>
+      <button id="install-app" data-i18n="home.install.button">Install Balón</button>
+    </aside>
 
     <div id="hud" hidden>
       <div id="room-badge">
@@ -79,22 +41,26 @@
         <span id="ping"></span>
       </div>
 
+      <div id="seats" role="status"></div>
+
       <div id="scoreboard">
         <div id="score">
           <span class="team red" data-i18n="score.red">RED</span>
           <span class="num" id="score-red">0</span>
-          <span class="sep">–</span>
+          <div id="clock"></div>
           <span class="num" id="score-blue">0</span>
           <span class="team blue" data-i18n="score.blue">BLUE</span>
         </div>
-        <div id="clock"></div>
       </div>
 
       <div id="actions">
+        <button id="room-audio" type="button"></button>
+        <button id="room-full" type="button"></button>
         <button id="team-btn" data-i18n-title="hud.team.title" data-i18n="hud.team">Switch team</button>
         <button id="leave-btn" data-i18n-title="hud.leave.title" data-i18n="hud.leave">Leave</button>
       </div>
 
+      <div id="live-goal" class="sr" role="status"></div>
       <div id="banner"><div id="banner-title"></div><div id="banner-sub"></div></div>
       <div id="notice"></div>
 
@@ -166,7 +132,16 @@
       <p data-i18n="rotate">Rotate your phone to landscape</p>
     </div>
 
-    <div id="toast"></div>
+    <dialog id="share" aria-labelledby="share-label">
+      <form method="dialog">
+        <label id="share-label" for="share-link" data-i18n="share.link">Invite link</label>
+        <input id="share-link" type="text" readonly spellcheck="false" />
+        <p class="muted" data-i18n="share.hint"></p>
+        <button class="primary" data-i18n="share.close">Close</button>
+      </form>
+    </dialog>
+
+    <div id="toast" role="status"></div>
 
     <script type="module" src="./main.ts"></script>
   </body>
