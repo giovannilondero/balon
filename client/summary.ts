@@ -1,40 +1,50 @@
 import type { Team } from "../shared/game.ts";
-import type { MatchReport, RoomInfo } from "../shared/protocol.ts";
-import type { NetClient } from "./net.ts";
+import type { MatchReport } from "../shared/protocol.ts";
 import { $ } from "./dom.ts";
 import { t } from "./i18n.ts";
 
 const TEAM_CSS: Record<Team, string> = { red: "#ff6b70", blue: "#6f9bff" };
+
+interface SummaryActions {
+  rematch(): void;
+  warmup(): void;
+  leave(): void;
+}
+
+interface SummarySource {
+  lastMatch: MatchReport | null;
+  hostId: string;
+}
 
 /** Schermata di fine partita: risultato, marcatori, possesso e statistiche. */
 export class SummaryView {
   private rendered: MatchReport | null = null;
   private renderedFor = "";
 
-  constructor(net: NetClient, onLeave: () => void) {
-    $("sum-rematch").addEventListener("click", () => net.send({ t: "start", minutes: net.room?.minutes }));
-    $("sum-warmup").addEventListener("click", () => net.send({ t: "warmup" }));
-    $("sum-leave").addEventListener("click", onLeave);
+  constructor(actions: SummaryActions) {
+    $("sum-rematch").addEventListener("click", () => actions.rematch());
+    $("sum-warmup").addEventListener("click", () => actions.warmup());
+    $("sum-leave").addEventListener("click", () => actions.leave());
   }
 
   /** Da chiamare a ogni frame: ridisegna solo se cambiano dati o ruoli. */
-  update(visible: boolean, room: RoomInfo | null, meId: string | null) {
+  update(visible: boolean, source: SummarySource | null, meId: string | null) {
     const el = $("summary");
-    const report = room?.lastMatch ?? null;
-    if (!visible || !report) {
+    const report = source?.lastMatch ?? null;
+    if (!visible || !source || !report) {
       if (!el.hidden) el.hidden = true;
       return;
     }
-    const key = `${room!.hostId}|${meId}`;
+    const key = `${source.hostId}|${meId}`;
     if (report !== this.rendered || key !== this.renderedFor) {
-      this.render(report, room!, meId);
+      this.render(report, source, meId);
       this.rendered = report;
       this.renderedFor = key;
     }
     if (el.hidden) el.hidden = false;
   }
 
-  private render(report: MatchReport, room: RoomInfo, meId: string | null) {
+  private render(report: MatchReport, source: SummarySource, meId: string | null) {
     const { winner } = report;
     $("sum-eyebrow").textContent = report.golden ? t("sum.golden") : t("sum.end", { time: formatTime(report.duration) });
     const title = $("sum-title");
@@ -88,10 +98,10 @@ export class SummaryView {
       }),
     );
 
-    const isHost = room.hostId === meId;
+    const isHost = source.hostId === meId;
     $("sum-rematch").hidden = !isHost;
     $("sum-warmup").hidden = !isHost;
-    const host = report.players.find((p) => p.id === room.hostId);
+    const host = report.players.find((p) => p.id === source.hostId);
     $("sum-wait").hidden = isHost;
     $("sum-wait").textContent = t("sum.wait", { name: host?.name ?? t("hud.host") });
   }

@@ -1,17 +1,10 @@
-import {
-  addPlayer,
-  createState,
-  MAX_PLAYERS,
-  removePlayer,
-  step,
-  type GameEvent,
-  type GameState,
-  type Input,
-  type Team,
-} from "../shared/game.ts";
+import { nearContact, CONTACT_TAIL } from "../shared/cadence.ts";
+import { MAX_PLAYERS, type GameEvent, type Input, type Team } from "../shared/game.ts";
+import { createSimulation, type StateView } from "../shared/sim/index.ts";
+import type { Intent } from "../shared/sim/schema.ts";
 import { enqueue, type Command } from "../shared/inputs.ts";
-import type { RoomInfo, RoomKind, RoomSummary, Snapshot } from "../shared/protocol.ts";
-import { BotBrain, botName, isBotId, newBotId, type BotLevel } from "./bot.ts";
+import type { BotLevel, RoomInfo, RoomKind, RoomSummary, Snapshot } from "../shared/protocol.ts";
+import { botName, isBotId, newBotId } from "./bot.ts";
 
 // Oltre 200 ms di ritardo conta solo il livello corrente, non i tap arretrati.
 const STALE_TICKS = 12;
@@ -19,16 +12,19 @@ const STALE_TICKS = 12;
 const CODE_CHARS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 
 export class Room {
-  readonly state: GameState = createState();
+  private readonly sim: ReturnType<typeof createSimulation>;
+  get state(): StateView { return this.sim.view().state; }
+  get botLevel() { return this.sim.view().level; }
   hostId: string;
   rosterVersion = 0;
-  botLevel: BotLevel = "medium";
   private events: GameEvent[] = [];
   private urgent = false;
-  private bots = new Map<string, BotBrain>();
+  private fastUntil = 0;
   /** Comandi arrivati in anticipo, ognuno col tick da cui vale. */
   private queued = new Map<string, Command[]>();
   private applied = new Map<string, number>();
+  /** Una CPU per posto fisso, con la propria identità anche dopo più cambi. */
+  private slots?: { id: string; name: string; cpuTeam: Team }[];
 
   readonly code: string;
   readonly hostName: string;
@@ -37,7 +33,11 @@ export class Room {
   readonly networkKey: string;
   minutes: number;
 
-  constructor(code: string, hostName: string, kind: RoomKind, networkKey: string, minutes: number, hostId: string) {
+  constructor(
+    code: string, hostName: string, kind: RoomKind, networkKey: string, minutes: number, hostId: string,
+    sim = createSimulation(crypto.getRandomValues(new Uint32Array(1))[0]),
+  ) {
+    this.sim = sim;
     this.code = code;
     this.hostName = hostName;
     this.kind = kind;
@@ -46,66 +46,100 @@ export class Room {
     this.hostId = hostId;
   }
 
+  request(intent: Intent) {
+    if (this.slots && intent.type === "team") return;
+    if (this.slots && intent.type === "presence") this.urgent = true;
+    const before = this.state.players;
+    this.sim.request(intent);
+    const after = this.state.players;
+    if (after.length !== before.length || after.some((p, i) => p.id !== before[i].id)) {
+      this.rosterVersion++;
+      if (this.slots) this.urgent = true;
+    }
+    this.collectEvents();
+  }
+
+  private collectEvents() {
+    this.events.push(...this.sim.events());
+  }
+
+  get max() { return this.slots?.length ?? MAX_PLAYERS; }
+
   get full() {
-    return this.state.players.length >= MAX_PLAYERS;
+    return this.state.players.length >= this.max;
   }
 
   /** Giocatori umani (connessi o in attesa di riconnessione). */
   get humans() {
-    return this.state.players.filter((p) => !this.bots.has(p.id)).length;
+    return this.state.players.length - this.sim.view().bots.length;
+  }
+
+  /** L'host occupa già il primo posto rosso. Completa la rosa prima di annunciarla. */
+  startTeams(size: number, level: BotLevel = "medium") {
+    this.setBotLevel(level);
+    const prefix = newBotId();
+    this.slots = Array.from({ length: 2 * size }, (_, i) => {
+      const cpuTeam: Team = i % 2 ? "blue" : "red";
+      const name = botName(cpuTeam, i ? Math.ceil(i / 2) : size);
+      return { id: `${prefix}-${i}`, name, cpuTeam };
+    });
+    for (const bot of this.slots.slice(1)) this.request({ type: "join", ...bot });
+    this.request({ type: "start", minutes: this.minutes });
   }
 
   add(id: string, name: string) {
     // Se è piena di CPU, un bot lascia il posto a una persona.
     if (this.full) {
       const counts = this.botCounts();
-      if (counts.red + counts.blue > 0) this.removeBot(counts.red >= counts.blue ? "red" : "blue");
+      const team = counts.red >= counts.blue ? "red" : "blue";
+      if (this.slots) {
+        const bot = this.slots.find(b => b.cpuTeam === team && this.isBot(b.id));
+        if (bot) this.request({ type: "join", id, name, replace: bot.id });
+        return;
+      }
+      if (counts.red + counts.blue > 0) this.removeBot(team);
     }
-    this.rosterVersion++;
-    addPlayer(this.state, id, name);
+    this.request({ type: "join", id, name });
   }
 
   /** Rimuove il giocatore; se era l'host passa il ruolo a un'altra persona. */
   remove(id: string) {
-    this.rosterVersion++;
-    removePlayer(this.state, id);
+    const bot = this.slots?.[this.state.players.findIndex(p => p.id === id)];
+    if (bot && this.humans > 1) this.request({ type: "join", ...bot, replace: id });
+    else this.request({ type: "leave", id });
     this.clearInputs(id);
     if (this.hostId === id) {
-      const people = this.state.players.filter((p) => !this.bots.has(p.id));
+      const people = this.state.players.filter((p) => !this.isBot(p.id));
       const next = people.find((p) => !p.away) ?? people[0];
       if (next) this.hostId = next.id;
     }
   }
 
   addBot(team: Team) {
-    if (this.full) return;
+    if (this.slots || this.full) return;
     const id = newBotId();
-    this.rosterVersion++;
-    addPlayer(this.state, id, botName(team, this.botCounts()[team] + 1), team);
-    this.bots.set(id, new BotBrain(id, this.botLevel));
+    this.request({ type: "join", id, name: botName(team, this.botCounts()[team] + 1), cpuTeam: team });
   }
 
   removeBot(team: Team) {
-    const bot = this.state.players.findLast((p) => p.team === team && this.bots.has(p.id));
+    if (this.slots) return;
+    const bot = this.state.players.findLast((p) => p.team === team && this.isBot(p.id));
     if (!bot) return;
-    this.rosterVersion++;
-    removePlayer(this.state, bot.id);
-    this.bots.delete(bot.id);
+    this.request({ type: "leave", id: bot.id });
   }
 
   setBotLevel(level: BotLevel) {
-    this.botLevel = level;
-    for (const brain of this.bots.values()) brain.level = level;
+    this.request({ type: "level", level });
   }
 
   botCounts(): Record<Team, number> {
     const counts = { red: 0, blue: 0 };
-    for (const p of this.state.players) if (this.bots.has(p.id)) counts[p.team]++;
+    for (const p of this.state.players) if (this.isBot(p.id)) counts[p.team]++;
     return counts;
   }
 
   /** Il comando vale dal tick `tick` (il client lo sta già mostrando); senza tick, o in ritardo, dal prossimo. */
-  queueInput(id: string, input: Input, tick: unknown, seq = 0) {
+  queueInput(id: string, input: Input, tick: unknown, seq = 0, asap = false) {
     const next = this.state.tick + 1;
     const at = typeof tick === "number" && Number.isInteger(tick) ? tick : next;
     const queue = this.queued.get(id) ?? [];
@@ -119,7 +153,10 @@ export class Room {
       const change = Math.abs(input.mx - previous.mx) + Math.abs(input.my - previous.my);
       if (previous.kick !== input.kick || change >= 80) this.urgent = true;
     }
-    enqueue(queue, { tick: at, input, seq }, this.state.tick);
+    // enqueue conserva l'ordine degli input e separa pressione e rilascio
+    // anche quando il client richiede il primo tick libero.
+    const immediate = asap && previous && previous.kick !== input.kick;
+    enqueue(queue, { tick: immediate ? next : at, input, seq }, this.state.tick);
     this.queued.set(id, queue);
   }
 
@@ -129,7 +166,7 @@ export class Room {
   }
 
   isBot(id: string) {
-    return this.bots.has(id);
+    return this.sim.view().bots.includes(id);
   }
 
   player(id: string) {
@@ -140,30 +177,27 @@ export class Room {
   tick() {
     const next = this.state.tick + 1;
     for (const [id, queue] of this.queued) {
-      const p = this.player(id);
       while (queue.length && queue[0].tick <= next) {
         const { input, seq } = queue.shift()!;
         if (seq) this.applied.set(id, seq);
-        if (p) p.input = input;
+        this.sim.input(id, input);
       }
       if (!queue.length) this.queued.delete(id);
     }
-    for (const brain of this.bots.values()) {
-      const p = this.player(brain.id);
-      if (p) brain.update(this.state, p);
-    }
-    const summary = this.state.summary;
-    step(this.state, this.events);
-    return this.state.summary !== summary;
-  }
-
-  /** Eventi generati fuori dalla simulazione (es. fischio d'inizio). */
-  push(event: GameEvent) {
-    this.events.push(event);
+    const match = this.state.match;
+    const ball = this.state.ball;
+    this.sim.tick();
+    // Conferma anche gli urti senza evento (sponde, deviazioni di corpo).
+    // Il client deve poter distinguere il rimbalzo dal tratto in volo libero.
+    const after = this.state.ball;
+    if (after.x !== ball.x + ball.vx || after.y !== ball.y + ball.vy) this.urgent = true;
+    this.collectEvents();
+    if (nearContact(this.state.players, after.x, after.y)) this.fastUntil = next + CONTACT_TAIL;
+    return match === "running" && this.state.match === "ended";
   }
 
   get needsSnapshot() {
-    return this.urgent || this.events.length > 0;
+    return this.urgent || this.events.length > 0 || this.state.tick < this.fastUntil;
   }
 
   summary(): RoomSummary {
@@ -172,8 +206,9 @@ export class Room {
       host: this.hostName,
       kind: this.kind,
       players: this.state.players.length,
-      cpu: this.bots.size,
-      max: MAX_PLAYERS,
+      cpu: this.sim.view().bots.length,
+      max: this.max,
+      ...(this.slots && { teamSize: this.max / 2 }),
       match: this.state.match,
     };
   }
@@ -183,12 +218,15 @@ export class Room {
     return {
       ...this.summary(),
       rosterVersion: this.rosterVersion,
-      roster: this.state.players.map(({ id, name }) => ({ id, name, bot: this.bots.has(id) })),
+      roster: this.state.players.map(({ id, name }) => ({ id, name, bot: this.isBot(id) })),
       hostId: this.hostId,
       minutes: this.minutes,
       bots: this.botCounts(),
       botLevel: this.botLevel,
-      lastMatch: last && { ...last, players: last.players.map((p) => ({ ...p, bot: isBotId(p.id) })) },
+      lastMatch: last && {
+        ...last, score: [...last.score], goals: [...last.goals],
+        players: last.players.map((p) => ({ ...p, bot: isBotId(p.id) })),
+      },
     };
   }
 
@@ -216,7 +254,7 @@ export class Room {
           .map(({ tick, input }) => [tick - s.tick, input.mx, input.my, input.kick ? 1 : 0]),
         ka: p.kickArmed,
         away: p.away,
-        bot: this.bots.has(p.id),
+        bot: this.isBot(p.id),
       })),
       score: [s.score.red, s.score.blue],
       match: s.match,

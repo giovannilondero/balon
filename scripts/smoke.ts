@@ -107,7 +107,8 @@ class Client {
       const done = (err: Error | null, m?: Msg) => {
         clearTimeout(timer);
         this.wake.delete(scan);
-        err ? ko(err) : ok(m!);
+        if (err) ko(err);
+        else ok(m!);
       };
       this.wake.add(scan);
       scan();

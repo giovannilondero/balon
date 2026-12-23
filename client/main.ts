@@ -1,14 +1,19 @@
+import { BrowserTickSource } from "@typeonce/ritmo-browser";
+import type { GameEvent } from "../shared/game.ts";
 import { NetClient, type RenderState } from "./net.ts";
 import { GameScene } from "./scene.ts";
 import { Controls } from "./input.ts";
 import { isTouchDevice, setupTouch } from "./touch.ts";
-import { Lobby } from "./lobby.ts";
+import { LocalGame } from "./local.ts";
+import type { LocalSetup } from "./local-match.ts";
+import { Chooser } from "./chooser.ts";
 import { Hud } from "./hud.ts";
 import { SummaryView } from "./summary.ts";
 import { setupInstall } from "./install.ts";
 import { $, toast } from "./dom.ts";
 import { t, translatePage } from "./i18n.ts";
-import { playGoal, playKick, playPost, playWhistle, unlockAudio } from "./audio.ts";
+import { expand, soundOn, toggleSound } from "./prefs.ts";
+import { playGoal, playKick, playPost, playWhistle } from "./audio.ts";
 
 const IDLE: RenderState = {
   ball: { x: 0, y: 0 },
@@ -26,102 +31,193 @@ translatePage();
 const touch = isTouchDevice();
 document.body.classList.toggle("touch", touch);
 
-const scene = new GameScene($("game"));
-const net = new NetClient();
+const scene = await GameScene.create($<HTMLCanvasElement>("game"));
+const net = new NetClient(false);
 const controls = new Controls(
   (i) => net.input(i),
-  () => net.send({ t: "team" }),
+  () => {
+    if (!net.room?.teamSize) net.send({ t: "team" });
+  },
 );
+const local = new LocalGame(touch, scene);
+const chooser = new Chooser({ start: startLocal }, net, touch);
 const touchPanel = $("touch");
-if (touch) setupTouch(touchPanel, controls);
+if (touch) {
+  setupTouch(touchPanel, {
+    setStick(x, y) {
+      (local.active ? local : controls).setStick(x, y);
+    },
+    setKick(down) {
+      (local.active ? local : controls).setKick(down);
+    },
+  });
+}
 
-const lobby = new Lobby(net, () => {
-  unlockAudio();
-  // Su mobile proviamo schermo intero + orizzontale; se il browser non vuole, pazienza.
-  if (touch && !document.fullscreenElement) {
-    document.documentElement
-      .requestFullscreen?.()
-      .then(() => (screen.orientation as ScreenOrientation & { lock?: (o: string) => Promise<void> }).lock?.("landscape"))
-      .catch(() => {});
-  }
-});
-const leave = () => net.send({ t: "leave" });
-const hud = new Hud(net, leave);
-const summary = new SummaryView(net, leave);
-/** Quando è finita la partita: il riepilogo arriva dopo un attimo, per vedere il fischio finale. */
+const names = new Map<string, { name: string; team: "red" | "blue" }>();
+/** Quando è finita la partita in rete: il riepilogo arriva dopo un attimo, per vedere il fischio finale. */
 let endedAt: number | null = null;
 const SUMMARY_DELAY_MS = 1300;
 
-lobby.show();
-setupInstall();
+function startLocal(setup: LocalSetup) {
+  scene.reset();
+  local.start(setup);
+  document.body.classList.add("playing");
+}
 
-net.onStatus = (s) => {
-  lobby.setConnection(s === "online" ? "" : t(s === "connecting" ? "conn.connecting" : "conn.offline"));
-  if (s === "online" && !net.room) net.send({ t: "list" });
-  if (s === "offline" && net.room) toast(t("conn.lost"));
-};
-net.onRooms = (rooms) => lobby.renderRooms(rooms);
-net.onError = (message) => toast(message);
-net.onRoom = (room) => {
-  const playing = room !== null;
-  document.body.classList.toggle("playing", playing);
-  controls.enabled = playing;
-  if (!playing) controls.reset();
-  if (room) {
-    lobby.hide();
-    if ($("hud").hidden) hud.show(room);
-    else hud.setRoom(room);
-    history.replaceState(null, "", `?p=${room.code}`);
-  } else {
-    hud.hide();
-    lobby.show();
-    history.replaceState(null, "", location.pathname);
+function leaveLocal() {
+  if (local.active) local.stop();
+  scene.reset();
+  document.body.classList.remove("playing");
+  chooser.home();
+}
+
+function leave() {
+  if (local.active) return leaveLocal();
+  if (net.status === "online") net.send({ t: "leave" });
+  else {
+    net.disconnect(true);
+    net.onRoom(null);
+  }
+}
+
+const hud = new Hud(net, leave);
+const summary = new SummaryView({
+  rematch() {
+    if (local.active) local.restart();
+    else net.send({ t: "start", minutes: net.room?.minutes });
+  },
+  warmup() {
+    net.send({ t: "warmup" });
+  },
+  leave() {
+    leave();
+  },
+});
+local.onMenu = leaveLocal;
+
+local.onEvent = (e: GameEvent) => {
+  if (!soundOn()) return;
+  switch (e.type) {
+    case "kick":
+      playKick();
+      return;
+    case "post":
+      playPost();
+      return;
+    case "goal":
+      playGoal();
+      return;
+    case "start":
+      playWhistle(1);
+      return;
+    case "golden":
+      playWhistle(2);
+      return;
+    case "end":
+      playWhistle(3);
+      return;
   }
 };
 
-const names = new Map<string, { name: string; team: "red" | "blue" }>();
-
-net.onPredictedKick = (e) => scene.kickEffect(e.x, e.y, names.get(e.id)?.team);
-net.onEvent = (e, predicted) => {
+net.onEvent = (e: GameEvent) => {
+  const sound = soundOn();
   switch (e.type) {
     case "kick":
-      if (!predicted) scene.kickEffect(e.x, e.y, names.get(e.id)?.team);
-      return playKick();
+      scene.flash(e.x, e.y, false);
+      if (sound) playKick();
+      return;
     case "post":
-      return playPost();
+      scene.flash(e.x, e.y, true);
+      if (sound) playPost();
+      return;
     case "goal": {
       const scorer = e.scorer ? names.get(e.scorer) : undefined;
-      hud.goal(e.team, scorer?.name ?? null, scorer !== undefined && scorer.team !== e.team);
-      scene.goalEffect();
-      return playGoal();
+      const own = scorer !== undefined && scorer.team !== e.team;
+      scene.goal(e.team, own, scorer?.name ?? "");
+      hud.goal(e.team, scorer?.name ?? null, own);
+      if (sound) playGoal();
+      return;
     }
     case "start":
       hud.start();
-      return playWhistle(1);
+      if (sound) playWhistle(1);
+      return;
     case "golden":
       hud.golden();
-      return playWhistle(2);
+      if (sound) playWhistle(2);
+      return;
     case "end":
       endedAt = performance.now();
-      return playWhistle(3);
+      if (sound) playWhistle(3);
+      return;
   }
 };
 
-let prev = performance.now();
-function frame(now: number) {
-  const dt = Math.min(0.1, (now - prev) / 1000);
-  prev = now;
-  const state = (net.room && net.sample(performance.now(), dt)) || IDLE;
-  names.clear();
-  for (const p of state.players) names.set(p.id, p);
-  if (net.room) hud.update(state, net.room, net.id);
-  if (state.match !== "ended") endedAt = null;
-  // Se rientri in una partita già finita endedAt è null: riepilogo subito.
-  const showSummary = net.room !== null && state.match === "ended" && (endedAt === null || now - endedAt > SUMMARY_DELAY_MS);
-  summary.update(showSummary, net.room, net.id);
-  const hidden = !(net.room && touch && state.match === "running" && !showSummary);
-  touchPanel.toggleAttribute("hidden", hidden);
-  scene.update(state, net.id, dt);
-  requestAnimationFrame(frame);
-}
-requestAnimationFrame(frame);
+net.onStatus = (s) => {
+  if (s === "offline" && net.room) toast(t("conn.lost"));
+  else if (!net.room) chooser.status(s);
+};
+net.onRooms = (rooms) => chooser.rooms(rooms);
+net.onError = (message) => chooser.error(message);
+net.onRoom = (room) => {
+  document.body.classList.toggle("playing", !!room);
+  document.body.classList.toggle("fixed-teams", !!room?.teamSize);
+  controls.enabled = !!room;
+  if (room) {
+    local.clearDemo();
+    chooser.entered(room);
+    if ($("hud").hidden) {
+      scene.reset();
+      hud.show(room);
+    } else hud.setRoom(room);
+    history.replaceState(null, "", `?p=${room.code}`);
+  } else {
+    scene.reset();
+    local.clearDemo();
+    controls.reset();
+    names.clear();
+    endedAt = null;
+    $("hud").inert = false;
+    summary.update(false, null, null);
+    hud.hide();
+    touchPanel.hidden = true;
+    chooser.home();
+  }
+};
+
+window.addEventListener("keydown", (e) => {
+  if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+  if (chooser.visible || $<HTMLDialogElement>("share").open) return;
+  const target = e.target;
+  if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || (target instanceof HTMLElement && target.isContentEditable)) {
+    return;
+  }
+  const key = e.key.toLowerCase();
+  if (key === "f") return void expand();
+  if (key === "m") return void toggleSound();
+  if (key === "i" && net.room && !$("hud").inert) $("copy-link").click();
+});
+
+BrowserTickSource.make(window).subscribe(({ deltaMS }) => {
+  const now = performance.now();
+  const dt = Math.min(0.1, deltaMS / 1000);
+  const room = net.room;
+  if (room) {
+    const state = net.sample(now, dt) || IDLE;
+    names.clear();
+    for (const p of state.players) names.set(p.id, p);
+    if (state.match !== "ended") endedAt = null;
+    const showSummary = state.match === "ended" && (endedAt === null || now - endedAt > SUMMARY_DELAY_MS);
+    hud.update(state, room, net.id);
+    summary.update(showSummary, room, net.id);
+    $("hud").inert = showSummary;
+    touchPanel.toggleAttribute("hidden", !(touch && state.match === "running"));
+    scene.online(state, net.id, dt);
+    return;
+  }
+  if (local.active || !chooser.coversPitch) local.frame(dt);
+});
+
+setupInstall();
+$("loading").remove();
+chooser.begin();

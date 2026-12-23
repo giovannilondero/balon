@@ -128,7 +128,7 @@ function inMatch(client: Client) {
 let statuses: string[];
 let rooms: (RoomInfo | null)[];
 let errors: string[];
-let events: [GameEvent, boolean][];
+let events: GameEvent[];
 
 function create() {
   const client = new NetClient();
@@ -139,7 +139,7 @@ function create() {
   client.onStatus = (s) => statuses.push(s);
   client.onRoom = (r) => rooms.push(r);
   client.onError = (e) => errors.push(e);
-  client.onEvent = (e, predicted) => events.push([e, predicted]);
+  client.onEvent = e => events.push(e);
   return client;
 }
 
@@ -192,7 +192,9 @@ test("decodifica snapshot binari con la rosa e consegna gli eventi in ordine, un
   const state = client.sample(performance.now(), 1 / 60);
   assert.ok(state);
   assert.deepEqual(state.players.map((p) => p.id), ["me", "cpu"]);
-  assert.deepEqual(events, [...first, ...second].map((e) => [e, false]));
+  advance(40);
+  client.sample(performance.now(), 1 / 60);
+  assert.deepEqual(events, [...first, ...second]);
   client.sample(performance.now(), 1 / 60);
   assert.equal(events.length, 3);
 });
@@ -333,7 +335,7 @@ test("stallo di 300 ms: gli input partono subito e il comando corrente viene ris
 
   ws.frame(binary(120, [{ type: "start", tick: 120 }])); // duplicato dopo la ripresa
   client.sample(performance.now(), 1 / 60);
-  assert.deepEqual(events, [[{ type: "start", tick: 120 }, false]]);
+  assert.deepEqual(events, [{ type: "start", tick: 120 }]);
 });
 
 test("heartbeat: senza pong per 8 s il socket si chiude con 4001", () => {
@@ -367,7 +369,7 @@ test("dopo un frame sospeso rimangono solo gli effetti recenti", () => {
   ws.frame(binary(101, [{ type: "kick", tick: 101, x: 1, y: 1, id: "cpu" }]));
   ws.frame(binary(200, [{ type: "end", tick: 200, winner: "red" }]));
   client.sample(performance.now(), 1 / 60);
-  assert.deepEqual(events, [[{ type: "end", tick: 200, winner: "red" }, false]]);
+  assert.deepEqual(events, [{ type: "end", tick: 200, winner: "red" }]);
 });
 
 test("il rilascio totale arriva al server anche se gli snapshot si interrompono", () => {
@@ -397,4 +399,282 @@ test("un tap fra due snapshot distanti non perde né la pressione né il rilasci
   ]);
   ws.frame(binary(132));
   assert.deepEqual(ws.of("input").at(-1)?.i, [0, 0, 0]);
+});
+
+test("due calci opposti si annullano senza mostrare il tiro locale né duplicare gli effetti", () => {
+  const client = create();
+  const ws = online(client);
+  ws.receive({ t: "joined", room });
+  const contact = (tick: number, hits: GameEvent[] = []) => ({
+    ...snap(tick, hits), players: [player("me", "red", -34), player("cpu", "blue", 34)],
+  });
+  ws.receive(contact(100));
+  const frame = () => client.sample(performance.now(), 1 / 60)!;
+  frame();
+  client.input([0, 0, 1]);
+  advance(17);
+  assert.ok(frame().players[0].k);
+  assert.equal(frame().ball.x, 0);
+  assert.deepEqual(events, []);
+  const hits: GameEvent[] = ["me", "cpu"].map(id => ({ type: "kick", id, x: 0, y: 0, tick: 104 }));
+  advance(17);
+  ws.receive(contact(102));
+  assert.equal(frame().ball.x, 0);
+  advance(33);
+  ws.frame(encodeSnapshot(contact(104, hits), room.rosterVersion));
+  assert.equal(frame().ball.x, 0);
+  assert.deepEqual(events, []);
+  for (let i = 0; i < 10; i++) {
+    advance(9);
+    assert.deepEqual(frame().ball, { x: 0, y: 0 });
+  }
+  assert.deepEqual(events, hits);
+});
+
+test("la palla parte al contatto confermato, si ferma senza dati e recupera senza saltare", () => {
+  const client = create();
+  const ws = inMatch(client);
+  const x = () => client.sample(performance.now(), 1 / 60)!.ball.x;
+  assert.equal(x(), 0);
+  advance(34);
+  ws.receive({ ...snap(102, [{ type: "kick", tick: 102, id: "cpu", x: 0, y: 0 }]), ball: [5, 0, 5, 0] });
+  assert.equal(x(), 0);
+  advance(18);
+  const first = x();
+  assert.ok(first > 0 && first < 1);
+  advance(17);
+  assert.equal(x(), 5);
+  assert.equal(events.length, 1);
+  for (let i = 0; i < 6; i++) {
+    advance(17);
+    assert.equal(x(), 5);
+  }
+  for (let tick = 104; tick <= 110; tick += 2) ws.receive({ ...snap(tick), ball: [5 * (tick - 101), 0, 5, 0] });
+  let before = x();
+  assert.equal(before, 5);
+  for (let i = 0; i < 12; i++) {
+    advance(17);
+    const after = x();
+    assert.ok(after >= before && after - before <= 5.7);
+    before = after;
+  }
+  assert.equal(before, 45);
+});
+
+test("una raffica conserva il cambio di direzione fra due tiri consecutivi", () => {
+  const client = create();
+  const ws = inMatch(client);
+  const x = () => client.sample(performance.now(), 1 / 60)!.ball.x;
+  assert.equal(x(), 0);
+  advance(50);
+  const hits: GameEvent[] = [
+    { type: "kick", id: "me", tick: 102, x: 0, y: 0 },
+    { type: "kick", id: "cpu", tick: 103, x: 5, y: 0 },
+  ];
+  ws.receive({ ...snap(103, hits), ball: [4, 0, -1, 0] });
+  assert.equal(x(), 0);
+  advance(33);
+  assert.ok(x() > 4.8);
+  advance(17);
+  assert.equal(x(), 4);
+  assert.deepEqual(events, hits);
+});
+
+test("dopo un gol il pallone ricompare a centrocampo senza passare attraverso i giocatori", () => {
+  const client = create();
+  const ws = online(client);
+  ws.receive({ t: "joined", room });
+  ws.receive({ ...snap(200), phase: "goal", phaseTimer: 2, ball: [570, 0, 0, 0] });
+  const x = () => client.sample(performance.now(), 1 / 60)!.ball.x;
+  assert.equal(x(), 570);
+  advance(34);
+  ws.receive({ ...snap(202), phase: "kickoff", players: [player("me", "red", -275), player("cpu", "blue", 275)] });
+  assert.equal(x(), 570);
+  advance(17);
+  assert.equal(x(), 570);
+  advance(17);
+  const kickoff = client.sample(performance.now(), 1 / 60)!;
+  assert.equal(kickoff.ball.x, 0);
+  assert.deepEqual(kickoff.players.map(p => p.x), [-275, 275]);
+});
+
+test("a portata di tiro il movimento laterale risponde senza attendere il prossimo snapshot", () => {
+  const client = create();
+  const ws = online(client);
+  ws.receive({ t: "joined", room });
+  ws.receive({ ...snap(100), players: [player("me", "red", -34), player("cpu", "blue", 34)] });
+  const frame = () => client.sample(performance.now(), 1 / 60)!;
+  frame();
+  client.input([0, 100, 0]);
+  advance(17);
+  const moved = frame();
+  assert.ok(moved.players[0].y > 0.1);
+  assert.equal(moved.players[1].y, 0);
+  assert.deepEqual(moved.ball, { x: 0, y: 0 });
+});
+
+test("un tap fra due frame illumina subito il disco senza inventare un impatto", () => {
+  const client = create();
+  inMatch(client);
+  const frame = () => client.sample(performance.now(), 1 / 60)!;
+  frame();
+  client.input([0, 0, 1]);
+  advance(4);
+  client.input([0, 0, 0]);
+  advance(12);
+  assert.equal(frame().players[0].k, true);
+  advance(80);
+  assert.equal(frame().players[0].k, false);
+  assert.deepEqual(events, []);
+});
+
+test("in corsa il disco locale non supera il pallone ancora in attesa di conferma", () => {
+  const client = create();
+  const ws = online(client);
+  ws.receive({ t: "joined", room });
+  ws.receive({ ...snap(100), players: [{ ...player("me", "red", -34), vx: 3 }, player("cpu", "blue", 200)] });
+  client.sample(performance.now(), 1 / 60);
+  client.input([100, 0, 1]);
+  for (let i = 0; i < 6; i++) {
+    advance(17);
+    const frame = client.sample(performance.now(), 1 / 60)!;
+    assert.equal(frame.ball.x, 0);
+    assert.ok(frame.players[0].x <= -31);
+  }
+});
+
+test("dopo un tiro la posizione locale recupera senza balzare in avanti", () => {
+  const client = create();
+  const ws = online(client);
+  ws.receive({ t: "joined", room });
+  const state = (tick: number) => ({
+    ...snap(tick), players: [{ ...player("me", "red", -34 + 3 * (tick - 100)), vx: 3 }, player("cpu", "blue", 200)],
+  });
+  ws.receive(state(100));
+  const frame = () => client.sample(performance.now(), 1 / 60)!;
+  frame();
+  client.input([100, 0, 1]);
+  advance(85);
+  let x = frame().players[0].x;
+  assert.equal(x, -31);
+  for (let tick = 101; tick <= 110; tick++) {
+    ws.receive({ ...state(tick), ball: [6 * (tick - 100), 0, 6, 0] });
+    advance(17);
+    const next = frame();
+    const moved: number = next.players[0].x - x;
+    assert.ok(moved >= 0 && moved < 4.7);
+    x = next.players[0].x;
+  }
+  assert.ok(x > -10);
+});
+
+test("passare a lato con nove unità di spazio non sposta il disco dalla sua traiettoria", () => {
+  const client = create();
+  const ws = online(client);
+  ws.receive({ t: "pong", c: performance.now() - 240 });
+  ws.receive({ t: "joined", room });
+  const me = player("me", "red", -40);
+  me.vx = 3;
+  me.y = 40;
+  me.i = [100, 0, 0];
+  ws.receive({ ...snap(100), players: [me, player("cpu", "blue", 200)] });
+  const frame = client.sample(performance.now(), 1 / 60)!;
+  assert.ok(frame.players[0].x > 0);
+  assert.equal(frame.players[0].y, 40);
+});
+
+test("solo le transizioni del tasto calcio chiedono l'applicazione immediata e conservano il tick", () => {
+  const client = create();
+  const ws = inMatch(client);
+  client.input([100, 0, 0]);
+  client.input([100, 0, 1]);
+  client.input([0, 0, 1]);
+  client.input([0, 0, 0]);
+  assert.deepEqual(ws.of("input").map(m => m.asap), [undefined, true, undefined, true]);
+  assert.ok(ws.of("input").every(m => m.k !== undefined && m.k > 100));
+});
+
+test("la palla mantiene la cadenza quando il giocatore è vicino ma arriva solo uno stato su due", () => {
+  const client = create();
+  const ws = online(client);
+  ws.receive({ t: "joined", room });
+  const start = performance.now();
+  let last = 0;
+  for (let frame = 0; frame < 160; frame++) {
+    const tick = frame / 2;
+    const time = Math.round(tick * 1000 / 60);
+    advance(start + time - performance.now());
+    if (frame % 4 === 0) {
+      ws.receive({
+        ...snap(100 + tick),
+        ball: [tick, 0, 1, 0],
+        players: [player("me", "red", tick - 34), player("cpu", "blue", 200)],
+      });
+    }
+    const x = client.sample(performance.now(), 1 / 120)!.ball.x;
+    if (frame > 10) assert.ok(x - last > 0.4 && x - last < 0.6);
+    last = x;
+  }
+});
+
+test("senza connessione automatica il socket si apre solo con connect, una volta", () => {
+  const client = new NetClient(false);
+  assert.equal(sockets().length, 0);
+
+  client.connect();
+  assert.equal(sockets().length, 1);
+  const ws = last();
+  assert.equal(ws.url, "ws://balon.test/ws");
+
+  client.connect();
+  assert.equal(sockets().length, 1);
+  ws.open();
+  assert.equal(ws.of("hello").length, 1);
+});
+
+test("disconnect ferma heartbeat e riconnessioni e azzera stanza e id", () => {
+  const client = create();
+  const ws = inMatch(client);
+  const statuses: string[] = [];
+  client.onStatus = (s) => statuses.push(s);
+  client.onRoom = () => assert.fail("disconnect non deve chiamare onRoom");
+
+  client.disconnect();
+  assert.equal(client.room, null);
+  assert.equal(client.id, null);
+  assert.equal(ws.readyState, FakeSocket.CLOSED);
+
+  advance(6000);
+  assert.equal(sockets().length, 1);
+  assert.deepEqual(statuses, []);
+});
+
+test("disconnect annulla anche una riconnessione in attesa", () => {
+  const client = create();
+  last().drop();
+  assert.equal(client.status, "offline");
+
+  client.disconnect();
+  advance(6000);
+  assert.equal(sockets().length, 1);
+  assert.equal(client.room, null);
+  assert.equal(client.id, null);
+});
+
+test("disconnect(true) cambia il token inviato nel prossimo hello", () => {
+  const client = create();
+  const ws = last();
+  ws.open();
+  const old = ws.of("hello")[0]!.token;
+
+  client.disconnect(true);
+  const fresh = sessionStore.getItem("balon:token");
+  assert.ok(fresh);
+  assert.notEqual(fresh, old);
+
+  client.connect();
+  const next = last();
+  assert.notEqual(next, ws);
+  next.open();
+  assert.equal(next.of("hello")[0]!.token, fresh);
 });

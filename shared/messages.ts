@@ -5,17 +5,12 @@
  */
 import * as Schema from "effect/Schema";
 import type { ClientMessage, RoomInfo, RoomSummary, ServerMessage, Snapshot } from "./protocol.ts";
+import { Finite, Team, BotLevel, Match, Phase, Pair, list, PlayerStats, MatchSummary } from "./sim/data.ts";
 
-const Finite = Schema.Finite;
-const Team = Schema.Literals(["red", "blue"]);
-const BotLevel = Schema.Literals(["easy", "medium", "hard"]);
 const RoomKind = Schema.Literals(["local", "online"]);
+const TeamSize = Finite.check(Schema.isInt(), Schema.isBetween({ minimum: 1, maximum: 5 }));
 const Bit = Schema.Literals([0, 1]);
-const Match = Schema.Literals(["warmup", "running", "ended"]);
-const Phase = Schema.Literals(["kickoff", "play", "goal"]);
 const Input = Schema.mutable(Schema.Tuple([Finite, Finite, Bit]));
-const Pair = Schema.mutable(Schema.Tuple([Finite, Finite]));
-const list = <S extends Schema.Top>(item: S) => Schema.mutable(Schema.Array(item));
 
 // ---- client -> server ----
 
@@ -28,6 +23,7 @@ export const ClientMessageSchema = Schema.Union([
     kind: RoomKind,
     minutes: Finite,
     cpu: Schema.optionalKey(BotLevel),
+    teamSize: Schema.optionalKey(TeamSize),
   }),
   Schema.Struct({ t: Schema.Literal("join"), name: Schema.String, code: Schema.String }),
   Schema.Struct({ t: Schema.Literal("leave") }),
@@ -35,6 +31,7 @@ export const ClientMessageSchema = Schema.Union([
     t: Schema.Literal("input"),
     i: Input,
     k: Schema.optionalKey(Finite),
+    asap: Schema.optionalKey(Schema.Literal(true)),
     seq: Schema.optionalKey(Finite.check(Schema.isUint32(), Schema.isGreaterThan(0))),
   }),
   Schema.Struct({ t: Schema.Literal("team") }),
@@ -54,38 +51,12 @@ const RoomSummarySchema = Schema.Struct({
   players: Finite,
   cpu: Finite,
   max: Finite,
+  teamSize: Schema.optionalKey(TeamSize),
   match: Match,
 });
 
-const GoalRecord = Schema.Struct({
-  time: Finite,
-  team: Team,
-  scorerId: Schema.NullOr(Schema.String),
-  scorerName: Schema.NullOr(Schema.String),
-  own: Schema.Boolean,
-});
-
-const ReportPlayer = Schema.Struct({
-  id: Schema.String,
-  name: Schema.String,
-  team: Team,
-  goals: Finite,
-  ownGoals: Finite,
-  kicks: Finite,
-  touches: Finite,
-  bot: Schema.Boolean,
-});
-
-const MatchReport = Schema.Struct({
-  winner: Schema.NullOr(Team),
-  score: Pair,
-  golden: Schema.Boolean,
-  duration: Finite,
-  goals: list(GoalRecord),
-  players: list(ReportPlayer),
-  possessionRed: Finite,
-  mvpId: Schema.NullOr(Schema.String),
-});
+const ReportPlayer = Schema.Struct({ ...PlayerStats.fields, bot: Schema.Boolean });
+const MatchReport = Schema.Struct({ ...MatchSummary.fields, players: list(ReportPlayer) });
 
 const RoomInfoSchema = Schema.Struct({
   ...RoomSummarySchema.fields,

@@ -13,20 +13,26 @@
     "bench": "node scripts/benchmark.ts",
     "bench:network": "node scripts/network.ts",
     "serve:cloudflare": "pnpm build && wrangler dev",
-    "icons": "bun scripts/icons.ts"
+    "icons": "bun scripts/icons.ts",
+    "lint": "oxlint shared server client tests scripts && ritmo-devtools lint shared/sim/lint.ts",
+    "check": "pnpm typecheck && pnpm lint && pnpm test"
   },
   "dependencies": {
-    "effect": "^4.2.1",
-    "three": "^0.187.0"
+    "@typeonce/ritmo": "0.30.0",
+    "@typeonce/ritmo-browser": "0.30.0",
+    "@typeonce/ritmo-math": "0.30.0",
+    "effect": "^4.2.1"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",
     "@cloudflare/workers-types": "^5.20261214.1",
     "@playwright/test": "^1.66.0",
     "@resvg/resvg-js": "^2.6.2",
+    "@typeonce/oxlint-plugin-ritmo": "0.30.0",
+    "@typeonce/ritmo-devtools": "0.30.0",
     "@types/bun": "^1.4.5",
-    "@types/three": "^0.187.0",
     "concurrently": "^10.1.0",
+    "oxlint": "1.98.0",
     "typescript": "^7.0.2",
     "vite": "^8.4.4",
     "wrangler": "^4.175.0"

@@ -1,20 +1,20 @@
 // Stanze, sessioni e loop di gioco, indipendenti dal trasporto:
 // `index.ts` li serve con Bun, `worker.ts` da un Durable Object su Cloudflare.
-import { backToWarmup, MATCH_MINUTES, MAX_PLAYERS, NO_INPUT, startMatch, switchTeam, TICK_RATE } from "../shared/game.ts";
+import { FixedLoop, Result } from "@typeonce/ritmo";
+import { SNAPSHOT_EVERY } from "../shared/cadence.ts";
+import { MATCH_MINUTES, STEP, TICK_RATE } from "../shared/game.ts";
 import { parseClientMessage } from "../shared/messages.ts";
 import { encodeSnapshot, SNAPSHOT_VERSION } from "../shared/snapshot.ts";
-import type { BotLevel, RoomKind, ServerMessage } from "../shared/protocol.ts";
+import { BOT_LEVELS, type ClientMessage, type ServerMessage } from "../shared/protocol.ts";
 import type { NetworkId } from "./network.ts";
-import { BOT_LEVELS } from "./bot.ts";
 import { newCode, Room } from "./rooms.ts";
 
 /** Quanto teniamo il posto a chi si disconnette (app in background, rete ballerina). */
 const GRACE_MS = 20_000;
 const DT = 1000 / TICK_RATE;
-/** Uno snapshot ogni due tick: tra l'uno e l'altro il client simula da sé. */
-const SNAPSHOT_EVERY = 2;
 /** Il messaggio più lungo del client sta ben sotto: oltre è spazzatura o un attacco. */
 const MESSAGE_MAX = 1024;
+type Creation = Extract<ClientMessage, { t: "create" }>;
 
 /** Un browser connesso, qualunque sia il server che lo regge. */
 export interface Peer {
@@ -42,7 +42,7 @@ export class Hub {
   /** Chi riceve gli aggiornamenti di ogni stanza (anche chi è in attesa di riconnessione). */
   private readonly members = new Map<Room, Set<Session>>();
   private tickAt = 0;
-  private loop: ReturnType<typeof setInterval> | null = null;
+  private loop: FixedLoop.Driver | null = null;
 
   message(ws: Peer, raw: string) {
     if (raw.length > MESSAGE_MAX) return;
@@ -67,7 +67,7 @@ export class Hub {
       case "list":
         return this.sendRooms(ws);
       case "create":
-        return this.create(ws, session, msg.name, msg.kind, msg.minutes, msg.cpu);
+        return this.create(ws, session, msg);
       case "join":
         return this.joinByCode(ws, session, msg.name, String(msg.code ?? ""));
       case "leave":
@@ -76,27 +76,29 @@ export class Hub {
       case "input": {
         const room = session.room;
         if (room?.player(session.id)) {
-          room.queueInput(session.id, { mx: clampAxis(msg.i[0]), my: clampAxis(msg.i[1]), kick: msg.i[2] === 1 }, msg.k, msg.seq);
+          room.queueInput(session.id, { mx: clampAxis(msg.i[0]), my: clampAxis(msg.i[1]), kick: msg.i[2] === 1 }, msg.k, msg.seq, msg.asap);
         }
         return;
       }
-      case "team":
-        if (session.room && !switchTeam(session.room.state, session.id)) {
-          send(ws, { t: "error", code: "team-switch-locked" });
-        }
+      case "team": {
+        const room = session.room;
+        if (!room) return;
+        const before = room.player(session.id)?.team;
+        room.request({ type: "team", id: session.id });
+        if (room.player(session.id)?.team === before) send(ws, { t: "error", code: "team-switch-locked" });
         return;
+      }
       case "start": {
         const room = session.room;
         if (!room || room.hostId !== session.id || room.state.match === "running") return;
         if (msg.minutes && (MATCH_MINUTES as readonly number[]).includes(msg.minutes)) room.minutes = msg.minutes;
-        startMatch(room.state, room.minutes);
-        room.push({ type: "start", tick: room.state.tick + 1 });
+        room.request({ type: "start", minutes: room.minutes });
         return this.broadcastRoom(room);
       }
       case "warmup": {
         const room = session.room;
         if (!room || room.hostId !== session.id || room.state.match !== "ended") return;
-        backToWarmup(room.state);
+        room.request({ type: "warmup" });
         return this.broadcastRoom(room);
       }
       case "bot": {
@@ -121,8 +123,7 @@ export class Hub {
     session.ws = null;
     const p = session.room?.player(session.id);
     if (p) {
-      p.away = true;
-      p.input = NO_INPUT;
+      session.room?.request({ type: "presence", id: session.id, away: true });
       session.room?.clearInputs(session.id);
     }
     session.graceTimer = setTimeout(() => {
@@ -137,30 +138,64 @@ export class Hub {
     if (this.loop) return;
     let last = performance.now();
     this.tickAt = last;
-    let acc = 0;
-    this.loop = setInterval(() => {
-      const now = performance.now();
-      acc = Math.min(acc + now - last, DT * 10);
-      last = now;
-      const steps = Math.floor(acc / DT);
-      if (!steps) return;
-      acc -= steps * DT;
-      this.tickAt = now - acc;
-      for (const room of this.rooms.values()) {
-        for (let i = 0; i < steps; i++) {
+    const source = FixedLoop.source(onTick => {
+      const id = setInterval(() => {
+        const now = performance.now();
+        const deltaMS = now - last;
+        last = now;
+        onTick({ deltaMS });
+      }, DT / 2);
+      return { stop: () => clearInterval(id) };
+    });
+    const loop = FixedLoop.start({
+      source, step: STEP, maxFrameSeconds: 10 * STEP.dt, maxStepsPerFrame: 10,
+      update: () => {
+        this.forEachRoom(room => {
           if (room.tick()) this.broadcastRoom(room);
+        });
+        return Result.success(undefined);
+      },
+      render: ({ fixedSteps, alpha }) => {
+        if (!this.rooms.size) {
+          this.loop?.stop();
+          this.loop = null;
+          return;
         }
-        // Dopo un rallentamento inviamo solo lo stato più recente, con tutti
-        // gli eventi. Un calcio o un gol parte anche fra due snapshot periodici.
-        if (steps >= SNAPSHOT_EVERY || room.state.tick % SNAPSHOT_EVERY === 0 || room.needsSnapshot) {
-          this.publishSnapshot(room);
-        }
-      }
-      if (!this.rooms.size && this.loop) {
-        clearInterval(this.loop);
+        if (!fixedSteps) return;
+        this.tickAt = last - alpha * DT;
+        // Dopo un recupero pubblichiamo solo lo stato finale con tutti gli eventi.
+        this.forEachRoom(room => {
+          if (fixedSteps >= SNAPSHOT_EVERY || room.state.tick % SNAPSHOT_EVERY === 0 || room.needsSnapshot) {
+            this.publishSnapshot(room);
+          }
+        });
+      },
+      onFailure: failure => {
         this.loop = null;
+        console.error("Loop Ritmo interrotto", failure);
+      },
+    });
+    if (!loop.ok) throw new Error(JSON.stringify(loop.error));
+    this.loop = loop.value;
+  }
+
+  // Le stanze condividono il loop. Se un runtime si rompe, rimuovilo senza
+  // invocare leave() sul mondo guasto né ritentare il tick a ogni intervallo.
+  private forEachRoom(run: (room: Room) => void) {
+    for (const room of this.rooms.values()) {
+      try {
+        run(room);
+      } catch (error) {
+        console.error(`Errore nella stanza ${room.code}`, error);
+        this.rooms.delete(room.code);
+        const members = this.members.get(room);
+        this.members.delete(room);
+        for (const session of members ?? []) {
+          session.room = null;
+          if (session.ws) send(session.ws, { t: "left" });
+        }
       }
-    }, DT / 2);
+    }
   }
 
   private publishSnapshot(room: Room) {
@@ -181,7 +216,7 @@ export class Hub {
           binary = null;
         }
       }
-      session.ws.send(session.binary && binary ? binary : (json ??= JSON.stringify(snap)));
+      deliver(session.ws, session.binary && binary ? binary : (json ??= JSON.stringify(snap)));
     }
   }
 
@@ -209,16 +244,16 @@ export class Hub {
     const p = room?.player(session.id);
     if (room && p) {
       room.clearInputs(session.id);
-      p.input = NO_INPUT;
-      p.away = false;
+      room.request({ type: "presence", id: session.id, away: false });
       send(ws, { t: "joined", room: room.info() });
     } else {
       session.room = null;
     }
   }
 
-  private create(ws: Peer, session: Session, rawName: string, kind: RoomKind, minutes: number, cpu?: BotLevel) {
-    const name = cleanName(rawName);
+  private create(ws: Peer, session: Session, options: Creation) {
+    const { kind, minutes, cpu, teamSize } = options;
+    const name = cleanName(options.name);
     if (!name) return send(ws, { t: "error", code: "name-required" });
     const room = new Room(
       newCode((c) => this.rooms.has(c)),
@@ -232,8 +267,8 @@ export class Hub {
     this.run();
     this.members.set(room, new Set());
     console.log(`# ${room.code} creata (${room.kind}, rete ${room.networkKey})`);
-    this.enter(ws, session, room, name);
-    if (cpu && BOT_LEVELS.includes(cpu)) {
+    this.enter(ws, session, room, name, options);
+    if (!teamSize && cpu && BOT_LEVELS.includes(cpu)) {
       room.setBotLevel(cpu);
       const me = room.player(session.id);
       room.addBot(me?.team === "red" ? "blue" : "red");
@@ -251,16 +286,17 @@ export class Hub {
       room.clearInputs(session.id);
       return send(ws, { t: "joined", room: room.info() });
     }
-    if (room.humans >= MAX_PLAYERS) return send(ws, { t: "error", code: "room-full" });
+    if (room.humans >= room.max) return send(ws, { t: "error", code: "room-full" });
     const name = cleanName(rawName);
     if (!name) return send(ws, { t: "error", code: "name-required" });
     this.enter(ws, session, room, name);
   }
 
-  private enter(ws: Peer, session: Session, room: Room, name: string) {
+  private enter(ws: Peer, session: Session, room: Room, name: string, setup?: Creation) {
     this.leave(session);
     session.room = room;
     room.add(session.id, name);
+    if (setup?.teamSize) room.startTeams(setup.teamSize, setup.cpu);
     this.members.get(room)?.add(session);
     send(ws, { t: "joined", room: room.info() });
     this.broadcastRoom(room);
@@ -297,12 +333,26 @@ export class Hub {
   }
 
   private publish(room: Room, data: string) {
-    for (const session of this.members.get(room) ?? []) session.ws?.send(data);
+    for (const session of this.members.get(room) ?? []) if (session.ws) deliver(session.ws, data);
   }
 }
 
 function send(ws: Peer, msg: ServerMessage) {
-  ws.send(JSON.stringify(msg));
+  deliver(ws, JSON.stringify(msg));
+}
+
+// Un socket chiuso durante un invio riguarda solo quella connessione.
+function deliver(ws: Peer, data: string | ArrayBuffer) {
+  try {
+    ws.send(data);
+  } catch (error) {
+    console.error("Invio WebSocket fallito", error);
+    try {
+      ws.close(1011, "Send failed");
+    } catch {
+      // Il trasporto ha già chiuso il socket.
+    }
+  }
 }
 
 function cleanName(raw: unknown) {

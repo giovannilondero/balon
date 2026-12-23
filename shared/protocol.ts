@@ -1,23 +1,26 @@
-import type { GameEvent, GameState, MatchSummary, PlayerStats, Team } from "./game.ts";
+import type { BotLevel, GameEvent, GameState, MatchSummary, PlayerStats, Team } from "./game.ts";
 
 export type RoomKind = "local" | "online";
-
-export type BotLevel = "easy" | "medium" | "hard";
-export const BOT_LEVELS: readonly BotLevel[] = ["easy", "medium", "hard"];
+export { BOT_LEVELS, type BotLevel } from "./game.ts";
 
 export type ClientMessage =
   /** Primo messaggio: il token permette di riprendere il posto dopo una disconnessione. */
   | { t: "hello"; token: string; binary?: 1 }
   | { t: "list" }
-  /** cpu: crea la partita con un avversario controllato dal computer. */
-  | { t: "create"; name: string; kind: RoomKind; minutes: number; cpu?: BotLevel }
+  /**
+   * cpu: crea la partita con un avversario controllato dal computer.
+   * Con teamSize (1–5) le squadre sono fisse: le CPU occupano i posti liberi al livello
+   * `cpu`, la partita parte subito e chi entra prende il posto di una CPU.
+   */
+  | { t: "create"; name: string; kind: RoomKind; minutes: number; cpu?: BotLevel; teamSize?: number }
   | { t: "join"; name: string; code: string }
   | { t: "leave" }
   /**
    * [mx, my, kick] con mx, my in [-100, 100]. k: il tick da cui vale, già simulato
-   * dal client in anticipo; il server lo applica a quel tick (o appena arriva, se è tardi).
+   * dal client in anticipo. Con asap il cambio del tasto calcio entra al primo
+   * tick libero e k resta il riferimento per scartare i tap obsoleti.
    */
-  | { t: "input"; i: [number, number, 0 | 1]; k?: number; seq?: number }
+  | { t: "input"; i: [number, number, 0 | 1]; k?: number; seq?: number; asap?: true }
   | { t: "team" }
   | { t: "start"; minutes?: number }
   /** Solo host: chiude il riepilogo e torna al palleggio libero. */
@@ -36,6 +39,8 @@ export interface RoomSummary {
   /** Quanti dei giocatori sono bot. */
   cpu: number;
   max: number;
+  /** Solo per le stanze a squadre fisse: giocatori per squadra. */
+  teamSize?: number;
   match: GameState["match"];
 }
 

@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { Room } from "../server/rooms.ts";
 import { MatchClock } from "../client/clock.ts";
 import { Predictor } from "../client/predict.ts";
-import { NO_INPUT, TICK_RATE, type Input } from "../shared/game.ts";
+import { NO_INPUT, TICK_RATE } from "../shared/game.ts";
+import { createSimulation, type StateView } from "../shared/sim/index.ts";
 import { MAX_AHEAD } from "../shared/inputs.ts";
 import { encodeSnapshot, decodeSnapshot } from "../shared/snapshot.ts";
 
@@ -11,21 +12,26 @@ const press = { ...NO_INPUT, kick: true };
 const dt = 1 / TICK_RATE;
 
 function setup() {
-  const room = new Room("TEST", "Ada", "online", "test", 2, "a");
+  const sim = createSimulation(1);
+  const room = new Room("TEST", "Ada", "online", "test", 2, "a", sim);
+  const place = (id: string, x: number) => sim.correct({
+    ...room.state, players: room.state.players.map(p => p.id === id ? { ...p, x } : p),
+  });
+  const ball = (patch: Partial<StateView["ball"]>) => sim.correct({
+    ...room.state, ball: { ...room.state.ball, ...patch },
+  });
   room.add("a", "Ada");
   room.add("b", "Ben");
-  room.player("a")!.x = -34;
+  place("a", -34);
   const predictor = new Predictor();
   const snap = () => decodeSnapshot(encodeSnapshot(room.snapshot(), room.rosterVersion), room.info().roster, room.rosterVersion)!;
   predictor.receive(snap());
   const sample = (tick: number) => predictor.sample(tick, "a", dt)!;
-  return { room, snap, sample, predictor };
+  return { room, snap, sample, predictor, place, ball };
 }
 
-test("un tap fra due frame muove la palla e genera un solo effetto anche durante il replay", () => {
+test("un tap fra due frame entra nella simulazione anche durante il replay", () => {
   const { room, snap, sample, predictor } = setup();
-  const rings: number[] = [];
-  predictor.onKick = (kick) => rings.push(kick.tick);
   sample(2.2); // il terzo tick è già stato simulato per interpolare
   for (const [seq, input] of [press, NO_INPUT].entries()) {
     const k = predictor.record(3, input, seq + 1);
@@ -33,7 +39,6 @@ test("un tap fra due frame muove la palla e genera un solo effetto anche durante
     room.queueInput("a", input, k, seq + 1);
   }
   assert.ok(sample(3).ball.x > 0);
-  assert.deepEqual(rings, [3]);
   room.tick();
   const early = snap();
   assert.equal(early.players[0].ack, undefined);
@@ -44,21 +49,16 @@ test("un tap fra due frame muove la palla e genera un solo effetto anche durante
   const confirmed = snap();
   assert.equal(confirmed.players[0].ack, 1);
   assert.deepEqual(confirmed.events.map((e) => e.type), ["kick"]);
-  assert.equal(predictor.confirmKick(3), true);
-  assert.equal(predictor.confirmKick(3), false);
   predictor.receive(confirmed);
   room.tick();
   const released = snap();
   assert.equal(released.players[0].ack, 2);
   assert.equal(released.players[0].i[2], 0);
   assert.ok(Math.abs(sample(4).ball.x - released.ball[0]) < 0.001);
-  assert.deepEqual(rings, [3]);
 });
 
 test("press e release in ritardo si spostano insieme finché arriva la conferma", () => {
   const { room, snap, sample, predictor } = setup();
-  let rings = 0;
-  predictor.onKick = () => rings++;
   predictor.record(2, press, 1);
   predictor.record(3, NO_INPUT, 2);
   sample(3);
@@ -73,14 +73,12 @@ test("press e release in ritardo si spostano insieme finché arriva la conferma"
   const hit = snap();
   assert.equal(hit.events[0].type, "kick");
   assert.equal(hit.players[0].ack, 1);
-  assert.equal(predictor.confirmKick(7), true);
   predictor.receive(hit);
   room.tick();
   const after = snap();
   predictor.receive(after);
   sample(10);
   assert.equal(after.players[0].ack, 2);
-  assert.equal(rings, 1);
 });
 
 test("le direzioni si accorpano, ogni pressione e rilascio sopravvive a un arrivo in blocco", () => {
@@ -128,8 +126,8 @@ test("l'orizzonte lascia spazio al rilascio e una raffica non blocca il tasto", 
 });
 
 test("contrasto simultaneo sulla palla: i due client simulano lo stesso tiro del server", () => {
-  const { room, predictor, snap } = setup();
-  room.player("b")!.x = 34;
+  const { room, predictor, snap, place } = setup();
+  place("b", 34);
   const other = new Predictor();
   for (const [id, client] of [["a", predictor], ["b", other]] as const) {
     room.queueInput(id, press, 3, 1);
@@ -156,12 +154,10 @@ test("contrasto simultaneo sulla palla: i due client simulano lo stesso tiro del
 });
 
 test("intercettazione: calcio tenuto, palla in corsa, stesso tick di contatto sui due lati", () => {
-  const { room, snap, sample, predictor } = setup();
-  Object.assign(room.state.ball, { x: 60, vx: -5 });
+  const { room, snap, sample, predictor, ball } = setup();
+  ball({ x: 60, vx: -5 });
   room.tick();
   predictor.receive(snap());
-  const rings: number[] = [];
-  predictor.onKick = (kick) => rings.push(kick.tick);
   room.queueInput("a", press, 3, 1);
   predictor.record(3, press, 1);
   for (let i = 2; i <= 18; i++) {
@@ -171,24 +167,35 @@ test("intercettazione: calcio tenuto, palla in corsa, stesso tick di contatto su
   }
   const hits = snap().events.filter((e) => e.type === "kick");
   assert.equal(hits.length, 1);
-  assert.deepEqual(rings, [hits[0].tick]);
+  assert.ok(hits[0].tick >= 3);
+});
+
+test("una correzione locale vicino alla palla non mostra un tiro fuori portata come possibile", () => {
+  const { room, snap, sample, predictor, place } = setup();
+  sample(6.5);
+  room.tick();
+  place("a", -38);
+  predictor.receive(snap());
+  const frame = sample(7);
+  assert.ok(Math.abs(frame.players[0].x + 38) <= 1);
+  assert.equal(frame.ball.x, 0);
 });
 
 test("una correzione vicino al tiro lascia al massimo un'unità di errore visivo", () => {
-  const { room, snap, sample, predictor } = setup();
+  const { room, snap, sample, predictor, ball } = setup();
   sample(6.5);
   room.tick();
-  room.state.ball.x = 18;
+  ball({ x: 18 });
   predictor.receive(snap());
   assert.ok(Math.abs(sample(7).ball.x - 18) <= 1);
 });
 
 test("un gol simulato non modifica il risultato prima della conferma", () => {
-  const { room, snap, sample, predictor } = setup();
-  room.state.match = "running";
-  room.state.timeLeft = 100;
+  const { room, snap, sample, predictor, ball } = setup();
+  room.request({ type: "start", minutes: 2 });
+  ball({ vx: 1 });
   room.tick();
-  Object.assign(room.state.ball, { x: 558, vx: 4 });
+  ball({ x: 558, vx: 4 });
   predictor.receive(snap());
   assert.deepEqual(sample(3).score, [0, 0]);
   room.tick();
@@ -222,7 +229,87 @@ test("un singolo picco non cambia l'anticipo per i dieci secondi successivi", ()
     clock.pong(now - late, now, tick);
     const shown = clock.sample(now)!;
     assert.ok(shown >= last);
-    assert.ok(Math.abs(shown - tick - 4.6) < 0.001);
+    assert.ok(Math.abs(shown - tick - 3.6) < 0.001);
     last = shown;
   }
+});
+
+test("una rosa nuova sostituisce i dischi predetti senza ereditare comandi o bot", () => {
+  const { room, snap, sample, predictor } = setup();
+  sample(5);
+  const update = () => {
+    room.tick();
+    const base = snap();
+    predictor.receive(base);
+    const frame = sample(base.tick + 5);
+    assert.deepEqual(frame.players.map(p => [p.id, p.name, p.bot]), base.players.map(p => [p.id, p.name, p.bot]));
+    return frame;
+  };
+  room.addBot("red");
+  const third = update().players[2];
+  assert.ok(third.bot);
+  room.queueInput("b", press, room.state.tick + 4, 1);
+  update();
+  room.remove("b");
+  room.add("c", "C");
+  const replacement = update();
+  assert.equal(replacement.players[1].id, third.id);
+  assert.equal(replacement.players[2].k, false);
+  room.removeBot("red");
+  assert.deepEqual(update().players.map(p => p.id), ["a", "c"]);
+  room.request({ type: "start", minutes: 2 });
+  assert.equal(update().match, "running");
+});
+
+test("un rimbalzo senza evento pubblica subito lo stato anche al tick dispari", () => {
+  const { room, snap, ball } = setup();
+  ball({ y: 308, vy: 5 });
+  room.tick();
+  assert.ok(room.state.ball.vy < 0);
+  assert.ok(room.needsSnapshot);
+  assert.deepEqual(snap().events, []);
+  room.tick();
+  assert.equal(room.needsSnapshot, false);
+});
+
+test("in LAN il comando parte al prossimo tick anche con ping inferiore a un passo", () => {
+  const clock = new MatchClock();
+  clock.snapshot(10, 0, 2);
+  clock.sample(0);
+  assert.equal(clock.inputTick(1), 11);
+});
+
+test("la stanza invia ogni tick al contatto e torna a 30 Hz dopo il recupero", () => {
+  const { room, snap, ball } = setup();
+  for (let i = 0; i < 5; i++) {
+    room.tick();
+    assert.ok(room.needsSnapshot);
+    snap();
+  }
+  ball({ x: 130 });
+  for (let i = 0; i < 12; i++) {
+    room.tick();
+    if (i < 9) assert.ok(room.needsSnapshot);
+    snap();
+  }
+  assert.equal(room.needsSnapshot, false);
+});
+
+test("un tap immediato usa il primo tick libero e non sopravvive a uno stallo lungo", () => {
+  const { room, snap } = setup();
+  room.queueInput("a", press, 5, 1, true);
+  room.queueInput("a", NO_INPUT, 6, 2, true);
+  room.tick();
+  const hit = snap();
+  assert.equal(hit.events[0].type, "kick");
+  assert.equal(hit.players[0].ack, 1);
+  room.tick();
+  assert.equal(snap().players[0].ack, 2);
+  for (let i = 0; i < 30; i++) room.tick();
+  room.queueInput("a", press, 7, 3, true);
+  room.queueInput("a", NO_INPUT, 8, 4, true);
+  room.tick();
+  const after = snap();
+  assert.equal(after.players[0].ack, 4);
+  assert.equal(after.players[0].i[2], 0);
 });

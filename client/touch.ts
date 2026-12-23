@@ -1,3 +1,4 @@
+import { Vec2 } from "@typeonce/ritmo-math";
 import type { Controls } from "./input.ts";
 
 const STICK_RADIUS = 56;
@@ -55,7 +56,7 @@ export function setupTouch(root: HTMLElement, controls: TouchControls): () => vo
     rest();
   };
   const releaseKick = () => {
-    for (const id of [...kickPointers]) tryRelease(kick, id);
+    for (const id of kickPointers) tryRelease(kick, id);
     kickPointers.clear();
     kick.classList.remove("pressed");
     controls.setKick(false);
@@ -81,20 +82,14 @@ export function setupTouch(root: HTMLElement, controls: TouchControls): () => vo
   });
   on<PointerEvent>(zone, "pointermove", (e) => {
     if (e.pointerId !== pointer) return;
-    let dx = e.clientX - origin.x;
-    let dy = e.clientY - origin.y;
-    const len = Math.hypot(dx, dy);
-    if (len > STICK_RADIUS) {
-      dx = (dx / len) * STICK_RADIUS;
-      dy = (dy / len) * STICK_RADIUS;
-    }
-    knob.style.translate = `${dx}px ${dy}px`;
-    const mag = Math.min(1, len / STICK_RADIUS);
+    const delta = Vec2.subtract({ x: e.clientX, y: e.clientY }, origin);
+    const offset = Vec2.clampLength(delta, STICK_RADIUS);
+    knob.style.translate = `${offset.x}px ${offset.y}px`;
+    const mag = Math.min(1, Vec2.length(delta) / STICK_RADIUS);
     if (mag < DEADZONE) return controls.setStick(0, 0);
-    // Direzione per intensità rimappata oltre la deadzone, così si parte morbidi da 0.
     const strength = (mag - DEADZONE) / (1 - DEADZONE);
-    const clampedLen = Math.min(len, STICK_RADIUS);
-    controls.setStick((dx / clampedLen) * strength, (dy / clampedLen) * strength);
+    const move = Vec2.scale(Vec2.normalizeOr(delta, Vec2.zero), strength);
+    controls.setStick(move.x, move.y);
   });
   const stickUp = (e: PointerEvent) => {
     if (e.pointerId === pointer) releaseStick();

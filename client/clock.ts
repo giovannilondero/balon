@@ -4,7 +4,6 @@ import { MAX_AHEAD } from "../shared/inputs.ts";
 const RATE = TICK_RATE / 1000;
 const MAX_LEAD = MAX_AHEAD - 3;
 const WINDOW = 20;
-const MARGIN = 1;
 
 /**
  * Stima il tick al quale arriverebbe un comando inviato ADESSO. Il pong
@@ -30,7 +29,7 @@ export class MatchClock {
       this.offset = estimate;
       this.windowStart = now;
       this.fastest = estimate;
-      this.initialLead = rtt === null ? 3 : Math.min(MAX_LEAD, rtt * RATE + MARGIN);
+      this.initialLead = rtt === null ? 3 : Math.min(MAX_LEAD, rtt * RATE);
       this.shown = null;
       this.arrivals = [];
       this.arrival = null;
@@ -56,7 +55,9 @@ export class MatchClock {
     if (this.arrivals.length > WINDOW) this.arrivals.shift();
     const sorted = [...this.arrivals].sort((a, b) => a - b);
     // A regime p95. Durante l'avvio basta un solo picco per falsare il max.
-    if (sorted.length >= 3) this.arrival = sorted[sorted.length - 2] + MARGIN;
+    // inputTick prenota già il tick successivo. Un altro tick di margine
+    // ritarderebbe ogni tiro confermato anche con una connessione stabile.
+    if (sorted.length >= 3) this.arrival = sorted[sorted.length - 2];
   }
 
   stalled(now: number) {
@@ -70,7 +71,7 @@ export class MatchClock {
   }
 
   private lead() {
-    return this.arrival === null ? this.initialLead : Math.min(MAX_LEAD, Math.max(1, this.arrival - this.offset));
+    return this.arrival === null ? this.initialLead : Math.min(MAX_LEAD, Math.max(0, this.arrival - this.offset));
   }
 
   /** Campiona anche tra due frame: un click su uno schermo a 30 Hz non
