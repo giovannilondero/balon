@@ -138,14 +138,34 @@ export class Hub {
     if (this.loop) return;
     let last = performance.now();
     this.tickAt = last;
+    // Da `last` al prossimo tick. Lo dice l'accumulatore di FixedLoop, non una griglia
+    // fissa: dopo un blocco lungo il loop scarta tempo e la griglia non vale più.
+    let nextMs = DT;
     const source = FixedLoop.source(onTick => {
-      const id = setInterval(() => {
+      let stopped = false;
+      let id: ReturnType<typeof setTimeout>;
+      const arm = () => {
+        // workerd conta i millisecondi interi e tronca le frazioni: arrotonda in su.
+        id = setTimeout(wake, Math.max(1, Math.ceil(nextMs - (performance.now() - last))));
+      };
+      const wake = () => {
         const now = performance.now();
         const deltaMS = now - last;
         last = now;
-        onTick({ deltaMS });
-      }, DT / 2);
-      return { stop: () => clearInterval(id) };
+        try {
+          onTick({ deltaMS });
+        } finally {
+          // `render` può fermare il loop durante onTick, quando `id` è già scattato.
+          if (!stopped) arm();
+        }
+      };
+      arm();
+      return {
+        stop: () => {
+          stopped = true;
+          clearTimeout(id);
+        },
+      };
     });
     const loop = FixedLoop.start({
       source, step: STEP, maxFrameSeconds: 10 * STEP.dt, maxStepsPerFrame: 10,
@@ -156,6 +176,7 @@ export class Hub {
         return Result.success(undefined);
       },
       render: ({ fixedSteps, alpha }) => {
+        nextMs = (1 - alpha) * DT;
         if (!this.rooms.size) {
           this.loop?.stop();
           this.loop = null;

@@ -21,7 +21,9 @@ the two discs' combined radii.
   pauses prediction while continuing to send timestamped input changes over the open socket.
   It resends the current input when snapshots resume. The server can still collapse stale taps
   if the outgoing connection also stalls.
-- The server simulates at 60 Hz. It normally sends state every other tick, with extra updates
+- The server simulates at 60 Hz. [The hub](../server/hub.ts) arms one timer for the next tick, using the
+  time left in the fixed loop's accumulator, so a tick leaves when it is due even after a stall.
+  It used to poll every 8.33 ms, which sent each state 0–8 ms late. It normally sends state every other tick, with extra updates
   for large input changes, events and ball deflections. It sends every tick near contact.
   After catching up it sends one state with all accumulated events. Where the socket exposes backpressure, it can skip intermediate states without events.
 - [Binary snapshots](../shared/snapshot.ts) use a versioned roster, float32 coordinates and a
@@ -207,3 +209,7 @@ For a real transport check, run `pnpm test:e2e` or start the Bun server and run
 `node scripts/smoke.ts ws://127.0.0.1:3001/ws`. The latter accepts only local addresses.
 It checks JSON and binary agreement, host transfer and reconnect, then drives ten clients
 through 2,510 commands and compares their common server snapshots tick by tick.
+
+Add `--lateness` to measure for ten seconds how late snapshots arrive against a 60 Hz grid.
+On local workerd the deadline timer moved the median from about 5 ms to 1.5 ms and the
+95th percentile from about 9 ms to 2.3 ms. Production timers were not measured.

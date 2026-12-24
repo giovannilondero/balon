@@ -160,6 +160,7 @@ net.onStatus = (s) => {
 net.onRooms = (rooms) => chooser.rooms(rooms);
 net.onError = (message) => chooser.error(message);
 net.onRoom = (room) => {
+  wake();
   document.body.classList.toggle("playing", !!room);
   document.body.classList.toggle("fixed-teams", !!room?.teamSize);
   controls.enabled = !!room;
@@ -198,7 +199,18 @@ window.addEventListener("keydown", (e) => {
   if (key === "i" && net.room && !$("hud").inert) $("copy-link").click();
 });
 
-BrowserTickSource.make(window).subscribe(({ deltaMS }) => {
+// Pausa e referto di una partita locale sono fermi: lì l'animazione si spegne.
+// Un'iscrizione nuova riparte da zero, quindi una lunga pausa non fa avanzare
+// la partita alla ripresa.
+const clock = BrowserTickSource.make(window);
+let animation: ReturnType<typeof clock.subscribe> | undefined;
+function wake() {
+  animation ??= clock.subscribe(frame);
+}
+scene.requestFrame = wake;
+wake();
+
+function frame({ deltaMS }: { deltaMS: number }) {
   const now = performance.now();
   const dt = Math.min(0.1, deltaMS / 1000);
   const room = net.room;
@@ -216,7 +228,12 @@ BrowserTickSource.make(window).subscribe(({ deltaMS }) => {
     return;
   }
   if (local.active || !chooser.coversPitch) local.frame(dt);
-});
+  // Solo dopo il frame: il pannello dev'essere già disegnato.
+  if (local.active && scene.resting) {
+    animation?.stop();
+    animation = undefined;
+  }
+}
 
 setupInstall();
 $("loading").remove();

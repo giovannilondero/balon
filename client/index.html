@@ -12,6 +12,10 @@
     <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
+    <!-- The stadium needs the three Latin faces before the first frame: fetch them with the CSS, not after it. -->
+    <link rel="preload" href="./fonts/BalonMedium-latin.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="./fonts/BalonBold-latin.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="./fonts/BalonDisplay-latin.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="./style.css" />
     <link rel="stylesheet" href="./room.css" />
     <link rel="stylesheet" href="./chooser.css" />

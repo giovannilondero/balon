@@ -129,7 +129,10 @@ export class LocalGame {
     window.addEventListener("keydown", this.onKey);
     window.addEventListener("blur", this.autoPause);
     document.addEventListener("visibilitychange", this.onVisibility);
-    onSoundChange(() => this.syncSound());
+    onSoundChange(() => {
+      this.syncSound();
+      this.scene.requestFrame();
+    });
     this.syncUi();
   }
 
@@ -156,6 +159,7 @@ export class LocalGame {
     this.lastState = frame;
     this.attachKeyboard(setup.mode);
     this.syncUi();
+    this.scene.requestFrame();
   }
 
   restart() {
@@ -181,6 +185,7 @@ export class LocalGame {
     this.clearDemo();
     this.resetInput();
     this.syncUi();
+    this.scene.requestFrame();
   }
 
   /** Il menu torna in campo: la prossima demo riparte da zero. */
@@ -205,6 +210,7 @@ export class LocalGame {
     this.pausedValue = false;
     this.page = "play";
     this.syncUi();
+    this.scene.requestFrame();
   }
 
   setStick(x: number, y: number) {
@@ -540,6 +546,7 @@ export class LocalGame {
       const choice = choiceOf(action);
       if (choice !== "none") this.selected = choice;
     }
+    this.scene.requestFrame();
   }
 
   private syncSound() {
@@ -624,5 +631,7 @@ export class LocalGame {
 
   private onVisibility = () => {
     if (document.visibilityState === "hidden") this.autoPause();
+    // Al ritorno il browser può aver buttato il contenuto del canvas.
+    else this.scene.invalidate();
   };
 }

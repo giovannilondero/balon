@@ -75,9 +75,12 @@ function setup(t: TestContext) {
   const join = (peer: MockPeer, room: Room, name = "Guest") => msg(peer, { t: "join", name, code: room.code });
 
   const runTicks = (ticks: number) => {
-    for (let i = 0; i < ticks * 2; i++) {
-      now += (DT / 2) * 1.001;
-      t.mock.timers.tick(DT / 2);
+    // Orologio e timer avanzano insieme, un millisecondo alla volta: un solo tick() lungo
+    // farebbe scattare una volta sola il timer che il loop riarma a ogni giro.
+    // Il millisecondo in più copre gli arrotondamenti sull'ultimo tick.
+    for (let ms = Math.ceil(ticks * DT) + 1; ms > 0; ms--) {
+      now += 1;
+      t.mock.timers.tick(1);
     }
   };
 

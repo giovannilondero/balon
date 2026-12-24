@@ -5,6 +5,8 @@
   "name": "balon",
   "main": "server/worker.ts",
   "compatibility_date": "2026-10-19",
+  // Rooms and simulation ship as one script: minified it is about 30% smaller to fetch and parse on a cold start.
+  "minify": true,
   "assets": {
     "directory": "./dist",
     // Every unknown path is the game, as on the Bun server.

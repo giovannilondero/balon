@@ -31,22 +31,117 @@ export interface LocalFrame {
 
 const italian = lang === "it";
 
+/** Uno spostamento più piccolo, in unità di campo, non merita un nuovo frame. */
+const STILL = 0.01;
+/** Tick di vita di un'increspatura, gli stessi di Arena.flash. */
+const RIPPLE_STEPS = 19;
+
+type Value = string | number | boolean | null;
+
+/** Tutto ciò che decide i pixel di un frame, a parte increspature e festa. */
+interface PaintKey {
+  /** Da confrontare con tolleranza: palla e giocatori, x e y alternate. */
+  positions: number[];
+  exact: Value[];
+}
+
+/** Appiattisce una vista: così ogni suo campo, anche futuro, entra nel confronto. */
+function flatten(value: unknown, into: Value[]) {
+  if (typeof value !== "object" || value === null) {
+    into.push(value as Value);
+    return;
+  }
+  if (Array.isArray(value)) into.push(value.length);
+  for (const item of Object.values(value)) flatten(item, into);
+}
+
+function paintKey(
+  mode: "online" | "local",
+  ball: { x: number; y: number },
+  players: ScenePlayer[],
+  scorer: string,
+  frame?: LocalFrame,
+): PaintKey {
+  const positions = [ball.x, ball.y];
+  // L'ordine dei giocatori conta: decide i numeri di maglia.
+  const exact: Value[] = [mode, scorer, players.length];
+  for (const p of players) {
+    positions.push(p.x, p.y);
+    exact.push(p.team, p.own, p.armed, p.away, p.name);
+  }
+  if (frame) {
+    exact.push(frame.duo);
+    flatten(frame.hud, exact);
+    flatten(frame.overlay, exact);
+  }
+  return { positions, exact };
+}
+
+function sameKey(a: PaintKey, b: PaintKey) {
+  return a.exact.length === b.exact.length
+    && a.positions.length === b.positions.length
+    && a.exact.every((value, i) => value === b.exact[i])
+    && a.positions.every((value, i) => Math.abs(value - b.positions[i]) <= STILL);
+}
+
 export class GameScene {
   private readonly surface: Surface;
   private readonly arena = new Arena();
   private scorer = "";
   private phase: RenderState["phase"] = "play";
   private accumulated = 0;
+  /** L'ultimo frame disegnato. null: il prossimo va disegnato comunque. */
+  private last: PaintKey | null = null;
+  /** Tick che mancano alla fine dell'ultima increspatura. */
+  private rippling = 0;
+  private paintedValue = 0;
+  private restingValue = false;
+  /** Lo stadio fuori schermo è andato perso: va rifatto prima del prossimo frame. */
+  private stale = false;
+
+  /** Chiede un frame a chi anima la scena, che potrebbe essersi fermato. */
+  requestFrame: () => void = () => {};
 
   /** Aspetta le facce: i cartelloni dello stadio hanno del testo. */
   static async create(canvas: HTMLCanvasElement) {
     await loadFaces();
-    return new GameScene(canvas);
+    const scene: GameScene = new GameScene(createSurface(canvas, () => scene.restored()));
+    // Dopo l'ascoltatore di createSurface, che butta le larghezze misurate
+    // con la faccia di ripiego.
+    document.fonts.addEventListener("loadingdone", () => scene.invalidate());
+    return scene;
   }
 
-  private constructor(canvas: HTMLCanvasElement) {
-    this.surface = createSurface(canvas);
+  /** Per i test basta una Surface qualsiasi; nel browser si passa da create(). */
+  constructor(surface: Surface) {
+    this.surface = surface;
     provide(this.surface, stadium);
+  }
+
+  /** Frame disegnati finora, senza quelli saltati perché identici. */
+  get painted() {
+    return this.paintedValue;
+  }
+
+  /** Pausa o referto già sullo schermo: finché nulla lo tocca, l'animazione può fermarsi. */
+  get resting() {
+    return this.restingValue;
+  }
+
+  /** Il prossimo frame va disegnato anche se nulla sembra cambiato. */
+  invalidate() {
+    this.last = null;
+    this.restingValue = false;
+    this.requestFrame();
+  }
+
+  /**
+   * I canvas sono tornati vuoti. Lo stadio si rifà una volta sola, al prossimo
+   * frame, anche se l'avviso arriva da tutti e tre.
+   */
+  restored() {
+    this.stale = true;
+    this.invalidate();
   }
 
   /** Tick di festa rimasti dopo un gol. */
@@ -60,17 +155,22 @@ export class GameScene {
     this.scorer = "";
     this.phase = "play";
     this.accumulated = 0;
+    this.rippling = 0;
+    this.invalidate();
   }
 
   /** Increspatura di un tiro (bianca) o di un palo (gialla). */
   flash(x: number, y: number, post: boolean) {
     this.arena.flash(x, y, post);
+    this.rippling = RIPPLE_STEPS;
+    this.invalidate();
   }
 
   /** `scorer` segue la squadra nel cartellone: un nome, "#3" oppure "". */
   goal(team: Team, own: boolean, scorer: string) {
     this.scorer = scorer;
     this.arena.goal(team, own);
+    this.invalidate();
   }
 
   /** Un passo della camera lenta che segue la palla dietro al menu. */
@@ -93,7 +193,8 @@ export class GameScene {
       away: p.away,
       name: p.id === meId || p.bot ? "" : p.name + (p.away ? " ···" : ""),
     }));
-    provide(this.surface, () => {
+    this.restingValue = false;
+    this.paint(paintKey("online", state.ball, players, this.scorer), () => {
       this.arena.paint(state.ball, players, { italian, local: false });
       if (this.arena.celebration > 0) this.arena.banner(italian, this.scorer);
     });
@@ -104,7 +205,7 @@ export class GameScene {
     this.settle(frame.state, frame.steps);
     const players = this.locals(frame.state);
     const overlay = frame.overlay;
-    provide(this.surface, () => {
+    this.paint(paintKey("local", frame.state.ball, players, this.scorer, frame), () => {
       this.arena.paint(frame.state.ball, players, { italian, local: frame.duo });
       hud(frame.hud);
       if (overlay.page === "goal" || (overlay.page === "play" && this.arena.celebration > 0)) {
@@ -115,13 +216,17 @@ export class GameScene {
         report(overlay.view);
       }
     });
+    // In pausa gli effetti sono fermi. Sotto il referto invece finiscono di sfumare.
+    this.restingValue = overlay.page === "pause" || (overlay.page === "report" && !this.animating);
   }
 
   /** La partita dimostrativa ingrandita dietro al menu. */
   title(state: RenderState, steps: number) {
-    this.arena.fade(steps);
+    this.fade(steps);
+    this.restingValue = false;
     const players = this.locals(state);
-    provide(this.surface, () => this.arena.title(state.ball, players, { italian, local: false }));
+    // La camera si muove anche a dischi fermi: qui non si salta mai un frame.
+    this.paint(null, () => this.arena.title(state.ball, players, { italian, local: false }));
   }
 
   private locals(state: RenderState) {
@@ -136,8 +241,36 @@ export class GameScene {
     }));
   }
 
-  private settle(state: RenderState, steps: number) {
+  /** Un'increspatura o la festa sono ancora in corso. */
+  private get animating() {
+    return this.rippling > 0 || this.arena.celebration > 0;
+  }
+
+  /**
+   * Disegna, a meno che il frame sia identico all'ultimo disegnato. Un frame
+   * saltato non tocca l'arena: la palla rotola dall'ultima posizione disegnata.
+   */
+  private paint(key: PaintKey | null, body: () => void) {
+    const animating = this.animating;
+    if (key && !animating && this.last && sameKey(this.last, key)) return;
+    if (this.stale) {
+      this.stale = false;
+      provide(this.surface, stadium);
+    }
+    provide(this.surface, body);
+    this.paintedValue += 1;
+    // Un frame con effetti non fa testo: finiti quelli, ne serve uno pulito.
+    this.last = animating ? null : key;
+  }
+
+  private fade(steps: number) {
     this.arena.fade(steps);
+    this.rippling = Math.max(0, this.rippling - steps);
+  }
+
+  /** Gira anche sui frame saltati: fa invecchiare gli effetti. */
+  private settle(state: RenderState, steps: number) {
+    this.fade(steps);
     // Al calcio d'inizio la festa è finita, anche se il contatore non è a zero.
     if (this.phase === "goal" && state.phase !== "goal") this.arena.celebration = 0;
     this.phase = state.phase;

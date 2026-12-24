@@ -126,6 +126,8 @@ export class Hud {
     const waiting = state.match === "warmup";
     $("host-panel").toggleAttribute("hidden", !(waiting && isHost));
     $("wait-host").toggleAttribute("hidden", !(waiting && !isHost));
+    // Fuori dal riscaldamento i due riquadri sono nascosti: niente testi da comporre.
+    if (!waiting) return;
     this.set("start-btn", t("hud.start"));
     const host = state.players.find((p) => p.id === room?.hostId);
     this.set("wait-host", t("hud.waitHost", { name: host?.name ?? t("hud.host") }));
