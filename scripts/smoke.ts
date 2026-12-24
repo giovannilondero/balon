@@ -2,14 +2,20 @@
  * Smoke test end to end contro un server già avviato (Bun o Wrangler), solo in loopback:
  *   node scripts/smoke.ts ws://127.0.0.1:PORT/ws
  * Due client veri: A in JSON, B con snapshot binari (hello.binary = 1).
+ *
+ * Con `--lateness` misura invece per 10 s il ritardo d'arrivo degli snapshot
+ * rispetto alla griglia a 60 Hz:
+ *   node scripts/smoke.ts ws://127.0.0.1:PORT/ws --lateness
  */
-import { MAX_PLAYERS } from "../shared/game.ts";
+import { MAX_PLAYERS, TICK_RATE } from "../shared/game.ts";
 import { parseServerMessage } from "../shared/messages.ts";
 import type { ClientMessage, RoomInfo, ServerMessage, Snapshot } from "../shared/protocol.ts";
 import { decodeSnapshot } from "../shared/snapshot.ts";
 
 const WAIT_MS = 5_000;
+const LATENESS_MS = 10_000;
 const raw = process.argv[2] ?? "";
+const lateness = process.argv[3] === "--lateness";
 const url = (() => {
   try {
     return new URL(raw);
@@ -18,8 +24,8 @@ const url = (() => {
   }
 })();
 const loopback = url && /^ws:$/.test(url.protocol) && (/^127(\.\d{1,3}){3}$/.test(url.hostname) || url.hostname === "[::1]");
-if (!loopback) {
-  console.error("uso: node scripts/smoke.ts ws://127.0.0.1:PORT/ws (solo indirizzi di loopback)");
+if (!loopback || (process.argv[3] !== undefined && !lateness)) {
+  console.error("uso: node scripts/smoke.ts ws://127.0.0.1:PORT/ws [--lateness] (solo indirizzi di loopback)");
   process.exit(2);
 }
 
@@ -181,6 +187,38 @@ async function fullRoom() {
   await Promise.all(clients.map((c) => c.close()));
 }
 
+/** Ogni snapshot porta il suo tick, quindi l'orario ideale è `tick * DT + offset`.
+ * Un invio può solo tardare: l'offset migliore è quello dell'arrivo più puntuale. */
+async function probeLateness() {
+  const c = new Client("Probe", true, token());
+  await c.open();
+  await c.hello();
+  c.send({ t: "create", name: c.name, kind: "online", minutes: 3 });
+  await c.waitFor("joined", (m) => m.t === "joined");
+  await sleep(1_000);
+
+  const offsets: number[] = [];
+  let tick = -1;
+  c.ws.addEventListener("message", () => {
+    const at = performance.now();
+    const m = c.log.at(-1);
+    if (m?.t !== "snap" || m.tick === tick) return;
+    tick = m.tick;
+    offsets.push(at - (tick * 1000) / TICK_RATE);
+  });
+  await sleep(LATENESS_MS);
+  check(offsets.length > 100, "troppo pochi snapshot per misurare: " + offsets.length);
+
+  // Se il server scarta tempo (blocco oltre 10 tick) la griglia si sposta e i percentili non valgono.
+  const tenth = Math.floor(offsets.length / 10);
+  const shift = Math.min(...offsets.slice(-tenth)) - Math.min(...offsets.slice(0, tenth));
+  const best = Math.min(...offsets);
+  const late = offsets.map((o) => o - best).sort((a, b) => a - b);
+  const at = (q: number) => late[Math.min(late.length - 1, Math.floor(q * late.length))]!.toFixed(1);
+  console.log(`ritardo snapshot: p50 ${at(0.5)} ms, p95 ${at(0.95)} ms, max ${at(1)} ms (${late.length} snapshot, deriva della griglia ${shift.toFixed(1)} ms)`);
+  await c.close();
+}
+
 async function main() {
   const a = new Client("A/json", false, token());
   const b = new Client("B/bin", true, token());
@@ -277,7 +315,7 @@ const deadline = setTimeout(() => {
   console.error("FALLITO: smoke oltre 60 s");
   process.exit(1);
 }, 60_000);
-main().then(
+(lateness ? probeLateness() : main()).then(
   () => (clearTimeout(deadline), process.exit(0)),
   (e) => (console.error(e instanceof Error ? e.message : e), process.exit(1)),
 );

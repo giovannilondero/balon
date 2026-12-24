@@ -93,7 +93,7 @@ pnpm build && pnpm start   # http://localhost:3001
 - [Ritmo simulation](shared/sim/) runs at 60 Hz. Each room owns one authoritative runtime. Each client predicts from confirmed state using the same input, physics and match rules.
 - [Schema](shared/sim/schema.ts) defines player entities, CPU memory, resources, events and the match state machine. The [server](shared/sim/schedule.ts) and [predictor](shared/sim/prediction.ts) share [field systems and a read-only view](shared/sim/field.ts).
 - [Rules](shared/sim/rules.ts) handle disc collisions, goals, possession and the final report. [CPU players](shared/sim/bot.ts) produce stick and kick input on the server.
-- [Protocol](shared/protocol.ts), [Effect schemas](shared/messages.ts) and [binary snapshots](shared/snapshot.ts) define the WebSocket contract.
+- [Protocol](shared/protocol.ts), [message validators](shared/messages.ts) and [binary snapshots](shared/snapshot.ts) define the WebSocket contract.
 - [Hub](server/hub.ts) runs the Ritmo fixed loop and manages sessions. [Rooms](server/rooms.ts) own input queues, acknowledgements and roster versions. [Bun](server/index.ts) and [Cloudflare](server/worker.ts) serve the same hub.
 - [Playback](client/playback.ts) draws the ball and contact effects from server snapshots. Local controls use prediction even at contact. Nearby opponents follow the ball timeline. See [multiplayer measurements](docs/multiplayer.md).
 - [Client](client/) handles the Canvas 2D painter ([client/paint](client/paint/)), controls, start menu, HUD, audio and translations.

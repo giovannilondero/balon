@@ -23,7 +23,13 @@ function color(rgb: number) {
 }
 const rgba = (c: number, v: number) => color(c) + Math.round(255 * v).toString(16).padStart(2, "0");
 
-export function createSurface(canvas: HTMLCanvasElement): Surface {
+/**
+ * Se il browser perde la grafica (processo GPU caduto, scheda in secondo piano
+ * su un telefono) i canvas tornano vuoti e con lo stato iniziale. Qui si rimette
+ * lo stato; `onRestored` avvisa che i livelli fuori schermo vanno ridisegnati.
+ * Arriva una volta per canvas: chi ascolta segna il lavoro e lo fa al prossimo frame.
+ */
+export function createSurface(canvas: HTMLCanvasElement, onRestored: () => void): Surface {
   const scale = Math.min(1.5, Math.max(1, Math.min(innerWidth / WIDTH, innerHeight / HEIGHT) * devicePixelRatio));
   const width = Math.round(WIDTH * scale);
   const height = Math.round(HEIGHT * scale);
@@ -39,11 +45,14 @@ export function createSurface(canvas: HTMLCanvasElement): Surface {
     c.height = i === 2 ? goalHeight : height;
     const ctx = c.getContext("2d", { alpha: i === 2 });
     if (!ctx) throw new Error("Canvas 2D unavailable");
+    return ctx;
+  });
+  const prepare = () => layers.forEach((ctx, i) => {
     ctx.setTransform(sx, 0, 0, sy, 0, i === 2 ? -goalTop : 0);
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
-    return ctx;
   });
+  prepare();
   let ctx = layers[0];
   let saved = 0;
   // Una sfumatura per colore di partenza: luci e ombre dei dischi cambiano
@@ -54,6 +63,31 @@ export function createSurface(canvas: HTMLCanvasElement): Surface {
   const widths = new Map<string, number>();
   document.fonts.addEventListener("loadingdone", () => widths.clear());
 
+  let lost = false;
+  const restored = () => {
+    lost = false;
+    prepare();
+    // La striscia è trasparente: se il suo contenuto è sopravvissuto, un
+    // secondo disegno si sommerebbe al primo.
+    layers[2].clearRect(0, 0, WIDTH, HEIGHT);
+    gradients.clear();
+    widths.clear();
+    saved = 0;
+    ctx = layers[0];
+    onRestored();
+  };
+  for (const { canvas: c } of layers) {
+    // Niente preventDefault(): in 2D, al contrario di WebGL, impedirebbe il ripristino.
+    c.addEventListener("contextlost", () => (lost = true));
+    c.addEventListener("contextrestored", restored);
+  }
+  // Una scheda nascosta può perdere il contesto senza ricevere il ripristino.
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible" || !layers[0].isContextLost) return;
+    if (layers.some((layer) => layer.isContextLost())) lost = true;
+    else if (lost) restored();
+  });
+
   return {
     layer(index) {
       ctx = layers[index];
@@ -61,6 +95,15 @@ export function createSurface(canvas: HTMLCanvasElement): Surface {
     stamp(index) {
       ctx.globalAlpha = 1;
       const source = layers[index].canvas;
+      if (index === 1 && ctx === layers[0] && !saved) {
+        // In pixel fisici la copia copre tutto il canvas. Passando dalla scala,
+        // a certe misure finisce un soffio prima del bordo e Chromium ricopia
+        // a ogni frame il buffer precedente.
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.drawImage(source, 0, 0);
+        ctx.setTransform(sx, 0, 0, sy, 0, 0);
+        return;
+      }
       if (index !== 2) {
         ctx.drawImage(source, 0, 0, WIDTH, HEIGHT);
         return;

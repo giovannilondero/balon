@@ -1,106 +1,96 @@
 /**
- * Schemi Effect dei messaggi JSON tra client e server, validati da entrambi i lati.
+ * Validatori dei messaggi JSON tra client e server, usati da entrambi i lati.
  * Il discriminante resta `t` per compatibilità con i client già distribuiti.
  * I tipi sono quelli di protocol.ts: i controlli in fondo garantiscono che coincidano.
+ * I messaggi accettati sono quelli degli schemi in tests/reference/messages.effect.ts.
  */
-import * as Schema from "effect/Schema";
 import type { ClientMessage, RoomInfo, RoomSummary, ServerMessage, Snapshot } from "./protocol.ts";
-import { Finite, Team, BotLevel, Match, Phase, Pair, list, PlayerStats, MatchSummary } from "./sim/data.ts";
+import type { GameEvent as Event } from "./sim/rules.ts";
+import {
+  Bool, BotLevel, Finite, intBetween, list, literals, Match, MatchSummary, nullOr, optional, Pair, Phase,
+  PlayerStats, struct, Team, Text, tuple, variants, type Of,
+} from "./sim/data.ts";
 
-const RoomKind = Schema.Literals(["local", "online"]);
-const TeamSize = Finite.check(Schema.isInt(), Schema.isBetween({ minimum: 1, maximum: 5 }));
-const Bit = Schema.Literals([0, 1]);
-const Input = Schema.mutable(Schema.Tuple([Finite, Finite, Bit]));
+const RoomKind = literals("local", "online");
+const TeamSize = intBetween(1, 5);
+const Bit = literals(0, 1);
+const Input = tuple(Finite, Finite, Bit);
 
 // ---- client -> server ----
 
-export const ClientMessageSchema = Schema.Union([
-  Schema.Struct({ t: Schema.Literal("hello"), token: Schema.String, binary: Schema.optionalKey(Schema.Literal(1)) }),
-  Schema.Struct({ t: Schema.Literal("list") }),
-  Schema.Struct({
-    t: Schema.Literal("create"),
-    name: Schema.String,
-    kind: RoomKind,
-    minutes: Finite,
-    cpu: Schema.optionalKey(BotLevel),
-    teamSize: Schema.optionalKey(TeamSize),
-  }),
-  Schema.Struct({ t: Schema.Literal("join"), name: Schema.String, code: Schema.String }),
-  Schema.Struct({ t: Schema.Literal("leave") }),
-  Schema.Struct({
-    t: Schema.Literal("input"),
-    i: Input,
-    k: Schema.optionalKey(Finite),
-    asap: Schema.optionalKey(Schema.Literal(true)),
-    seq: Schema.optionalKey(Finite.check(Schema.isUint32(), Schema.isGreaterThan(0))),
-  }),
-  Schema.Struct({ t: Schema.Literal("team") }),
-  Schema.Struct({ t: Schema.Literal("start"), minutes: Schema.optionalKey(Finite) }),
-  Schema.Struct({ t: Schema.Literal("warmup") }),
-  Schema.Struct({ t: Schema.Literal("bot"), team: Team, delta: Schema.Literals([1, -1]) }),
-  Schema.Struct({ t: Schema.Literal("botLevel"), level: BotLevel }),
-  Schema.Struct({ t: Schema.Literal("ping"), c: Finite }),
-]);
+export const ClientMessageSchema = variants("t", {
+  hello: { token: Text, binary: optional(literals(1)) },
+  list: {},
+  create: { name: Text, kind: RoomKind, minutes: Finite, cpu: optional(BotLevel), teamSize: optional(TeamSize) },
+  join: { name: Text, code: Text },
+  leave: {},
+  input: { i: Input, k: optional(Finite), asap: optional(literals(true)), seq: optional(intBetween(1, 0xffffffff)) },
+  team: {},
+  start: { minutes: optional(Finite) },
+  warmup: {},
+  bot: { team: Team, delta: literals(1, -1) },
+  botLevel: { level: BotLevel },
+  ping: { c: Finite },
+});
 
 // ---- server -> client ----
 
-const RoomSummarySchema = Schema.Struct({
-  code: Schema.String,
-  host: Schema.String,
+const RoomSummarySchema = struct({
+  code: Text,
+  host: Text,
   kind: RoomKind,
   players: Finite,
   cpu: Finite,
   max: Finite,
-  teamSize: Schema.optionalKey(TeamSize),
+  teamSize: optional(TeamSize),
   match: Match,
 });
 
-const ReportPlayer = Schema.Struct({ ...PlayerStats.fields, bot: Schema.Boolean });
-const MatchReport = Schema.Struct({ ...MatchSummary.fields, players: list(ReportPlayer) });
+const ReportPlayer = struct({ ...PlayerStats.fields, bot: Bool });
+const MatchReport = struct({ ...MatchSummary.fields, players: list(ReportPlayer) });
 
-const RoomInfoSchema = Schema.Struct({
+const RoomInfoSchema = struct({
   ...RoomSummarySchema.fields,
-  rosterVersion: Schema.optionalKey(Finite),
-  roster: Schema.optionalKey(list(Schema.Struct({ id: Schema.String, name: Schema.String, bot: Schema.Boolean }))),
-  hostId: Schema.String,
+  rosterVersion: optional(Finite),
+  roster: optional(list(struct({ id: Text, name: Text, bot: Bool }))),
+  hostId: Text,
   minutes: Finite,
-  bots: Schema.Struct({ red: Finite, blue: Finite }),
+  bots: struct({ red: Finite, blue: Finite }),
   botLevel: BotLevel,
-  lastMatch: Schema.NullOr(MatchReport),
+  lastMatch: nullOr(MatchReport),
 });
 
-const GameEvent = Schema.Union([
-  Schema.Struct({ type: Schema.Literal("kick"), tick: Finite, id: Schema.String, x: Finite, y: Finite }),
-  Schema.Struct({ type: Schema.Literal("goal"), tick: Finite, team: Team, scorer: Schema.NullOr(Schema.String) }),
-  Schema.Struct({ type: Schema.Literal("post"), tick: Finite, x: Finite, y: Finite }),
-  Schema.Struct({ type: Schema.Literal("start"), tick: Finite }),
-  Schema.Struct({ type: Schema.Literal("golden"), tick: Finite }),
-  Schema.Struct({ type: Schema.Literal("end"), tick: Finite, winner: Schema.NullOr(Team) }),
-]);
+const GameEvent = variants("type", {
+  kick: { tick: Finite, id: Text, x: Finite, y: Finite },
+  goal: { tick: Finite, team: Team, scorer: nullOr(Text) },
+  post: { tick: Finite, x: Finite, y: Finite },
+  start: { tick: Finite },
+  golden: { tick: Finite },
+  end: { tick: Finite, winner: nullOr(Team) },
+});
 
-export const isGameEvent = Schema.is(GameEvent);
+export const isGameEvent = GameEvent.is;
 
-const SnapshotPlayer = Schema.Struct({
-  id: Schema.String,
-  name: Schema.String,
+const SnapshotPlayer = struct({
+  id: Text,
+  name: Text,
   team: Team,
   x: Finite,
   y: Finite,
   vx: Finite,
   vy: Finite,
   i: Input,
-  pk: Schema.Boolean,
-  ack: Schema.optionalKey(Finite),
-  future: Schema.optionalKey(list(Schema.mutable(Schema.Tuple([Finite, Finite, Finite, Bit])))),
-  ka: Schema.Boolean,
-  away: Schema.Boolean,
-  bot: Schema.Boolean,
+  pk: Bool,
+  ack: optional(Finite),
+  future: optional(list(tuple(Finite, Finite, Finite, Bit))),
+  ka: Bool,
+  away: Bool,
+  bot: Bool,
 });
 
-const SnapshotSchema = Schema.Struct({
-  t: Schema.Literal("snap"),
+const SnapshotFields = {
   tick: Finite,
-  ball: Schema.mutable(Schema.Tuple([Finite, Finite, Finite, Finite])),
+  ball: tuple(Finite, Finite, Finite, Finite),
   players: list(SnapshotPlayer),
   score: Pair,
   match: Match,
@@ -108,40 +98,28 @@ const SnapshotSchema = Schema.Struct({
   phaseTimer: Finite,
   kickoffTeam: Team,
   timeLeft: Finite,
-  golden: Schema.Boolean,
+  golden: Bool,
   events: list(GameEvent),
-});
+};
 
-export const ServerMessageSchema = Schema.Union([
-  Schema.Struct({ t: Schema.Literal("welcome"), id: Schema.String }),
-  Schema.Struct({
-    t: Schema.Literal("rooms"),
-    rooms: list(RoomSummarySchema),
-    network: Schema.Literals(["lan", "internet"]),
-  }),
-  Schema.Struct({ t: Schema.Literal("joined"), room: RoomInfoSchema }),
-  Schema.Struct({ t: Schema.Literal("room"), room: RoomInfoSchema }),
-  Schema.Struct({ t: Schema.Literal("left") }),
-  Schema.Struct({
-    t: Schema.Literal("error"),
-    code: Schema.Literals([
-      "bad-token",
-      "name-required",
-      "room-not-found",
-      "room-local-only",
-      "room-full",
-      "team-switch-locked",
-    ]),
-  }),
-  Schema.Struct({ t: Schema.Literal("pong"), c: Finite, a: Schema.optionalKey(Finite) }),
-  SnapshotSchema,
-]);
+export const ServerMessageSchema = variants("t", {
+  welcome: { id: Text },
+  rooms: { rooms: list(RoomSummarySchema), network: literals("lan", "internet") },
+  joined: { room: RoomInfoSchema },
+  room: { room: RoomInfoSchema },
+  left: {},
+  error: {
+    code: literals("bad-token", "name-required", "room-not-found", "room-local-only", "room-full", "team-switch-locked"),
+  },
+  pong: { c: Finite, a: optional(Finite) },
+  snap: SnapshotFields,
+});
 
 // ---- parsing ----
 
-/** Type guard sincrono, senza eccezioni: è il percorso caldo (input e snapshot a ogni tick). */
-export const isClientMessage: (u: unknown) => u is ClientMessage = Schema.is(ClientMessageSchema);
-export const isServerMessage: (u: unknown) => u is ServerMessage = Schema.is(ServerMessageSchema);
+/** Type guard sincrono, senza eccezioni né copie: è il percorso caldo (input e snapshot a ogni tick). */
+export const isClientMessage: (u: unknown) => u is ClientMessage = ClientMessageSchema.is;
+export const isServerMessage: (u: unknown) => u is ServerMessage = ServerMessageSchema.is;
 
 function parseJson(raw: string): unknown {
   try {
@@ -162,16 +140,15 @@ export function parseServerMessage(raw: string): ServerMessage | null {
   return isServerMessage(u) ? u : null;
 }
 
-// ---- gli schemi coincidono con i tipi di protocol.ts (in entrambe le direzioni) ----
+// ---- i validatori coincidono con i tipi di protocol.ts (in entrambe le direzioni) ----
 
 type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 type Check<T extends true> = T;
 export type _TypeChecks = [
-  Check<Same<typeof ClientMessageSchema.Type, ClientMessage>>,
-  Check<Same<typeof ServerMessageSchema.Type, ServerMessage>>,
-  Check<Same<typeof RoomSummarySchema.Type, RoomSummary>>,
-  Check<Same<typeof RoomInfoSchema.Type, RoomInfo>>,
-  Check<Same<typeof SnapshotSchema.Type, Snapshot>>,
-  Check<Same<typeof ClientMessageSchema.Encoded, ClientMessage>>,
-  Check<Same<typeof ServerMessageSchema.Encoded, ServerMessage>>,
+  Check<Same<Of<typeof ClientMessageSchema>, ClientMessage>>,
+  Check<Same<Of<typeof ServerMessageSchema>, ServerMessage>>,
+  Check<Same<Of<typeof RoomSummarySchema>, RoomSummary>>,
+  Check<Same<Of<typeof RoomInfoSchema>, RoomInfo>>,
+  Check<Same<Extract<Of<typeof ServerMessageSchema>, { t: "snap" }>, Snapshot>>,
+  Check<Same<Of<typeof GameEvent>, Event>>,
 ];

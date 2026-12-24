@@ -194,9 +194,6 @@ importers:
       '@typeonce/ritmo-math':
         specifier: 0.30.0
         version: 0.30.0(typescript@7.0.2)
-      effect:
-        specifier: ^4.2.1
-        version: 4.2.1
     devDependencies:
       '@axe-core/playwright':
         specifier: ^4.14.1
@@ -222,6 +219,9 @@ importers:
       concurrently:
         specifier: ^10.1.0
         version: 10.1.0
+      effect:
+        specifier: ^4.2.1
+        version: 4.2.1
       oxlint:
         specifier: 1.98.0
         version: 1.98.0

@@ -84,10 +84,12 @@ function setup(t: TestContext) {
 
   /** Fa girare il loop per circa `ticks` tick di simulazione. */
   const runTicks = (ticks: number) => {
-    // Un filo più di DT/2 per giro: gli arrotondamenti non devono farci perdere un tick.
-    for (let i = 0; i < ticks * 2; i++) {
-      now += (DT / 2) * 1.001;
-      t.mock.timers.tick(DT / 2);
+    // Orologio e timer avanzano insieme, un millisecondo alla volta: un solo tick() lungo
+    // farebbe scattare una volta sola il timer che il loop riarma a ogni giro.
+    // Il millisecondo in più copre gli arrotondamenti sull'ultimo tick.
+    for (let ms = Math.ceil(ticks * DT) + 1; ms > 0; ms--) {
+      now += 1;
+      t.mock.timers.tick(1);
     }
   };
 
